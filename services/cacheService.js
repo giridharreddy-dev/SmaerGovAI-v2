@@ -8,12 +8,18 @@ if (process.env.REDIS_URL && process.env.REDIS_URL.startsWith('redis')) {
 export const redisClient = createClient({
   url: redisUrl,
   socket: {
-    reconnectStrategy: (retries) => Math.min(retries * 100, 3000),
+    reconnectStrategy: (retries) => {
+      if (process.env.NODE_ENV === 'test' || process.env.REDIS_DISABLED === 'true' || retries > 5) {
+        return false;
+      }
+      return Math.min(retries * 100, 3000);
+    },
     connectTimeout: 2000,
-  }
+  },
 });
 
 let isRedisConnected = false;
+let connectInitiated = false;
 const memoryCache = new Map();
 const MEMORY_CACHE_MAX = 5000;
 
@@ -34,9 +40,40 @@ redisClient.on('end', () => {
   isRedisConnected = false;
 });
 
-redisClient.connect().catch(() => {
-  console.log('ℹ️ Redis standalone server not reached; using in-memory high-speed LRU fallback cache.');
-});
+/**
+ * Initiates Redis connection if not in test/disabled mode.
+ */
+export async function initCache() {
+  if (connectInitiated || process.env.NODE_ENV === 'test' || process.env.REDIS_DISABLED === 'true') {
+    return false;
+  }
+  connectInitiated = true;
+  try {
+    await redisClient.connect();
+    return true;
+  } catch {
+    console.log('ℹ️ Redis standalone server not reached; using in-memory high-speed LRU fallback cache.');
+    return false;
+  }
+}
+
+/**
+ * Gracefully disconnects Redis client if open.
+ */
+export async function closeCache() {
+  if (redisClient.isOpen) {
+    try {
+      await redisClient.quit();
+    } catch {
+      redisClient.destroy();
+    }
+  }
+  isRedisConnected = false;
+}
+
+if (process.env.NODE_ENV !== 'test' && process.env.REDIS_DISABLED !== 'true') {
+  initCache();
+}
 
 export async function getCache(key) {
   // 1. Check in-memory fast tier (0ms latency)

@@ -1,8 +1,11 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Zero-Trust default: deny all direct client SDK reads and writes.
+    // All Firestore operations are mediated server-side using Firebase Admin SDK
+    // credentials and authenticated Express admin routes.
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
   }
 }

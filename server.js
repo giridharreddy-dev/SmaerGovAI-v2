@@ -1,169 +1,165 @@
 import express from 'express';
 import session from 'express-session';
 import cookieParser from 'cookie-parser';
+import helmet from 'helmet';
+import cors from 'cors';
+import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
 import QRCode from 'qrcode';
 import path from 'path';
+import os from 'os';
 import fs from 'fs';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
-import { createClient } from 'redis';
-import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore, collection, doc, setDoc, addDoc, getDoc, getDocs, deleteDoc, getCountFromServer, query, orderBy, limit as fsLimit } from 'firebase/firestore';
 import { scrapeAndSyncIndiaGovSchemes } from './scripts/scrape_india_gov_schemes.js';
-import { extractTextFromPdf, extractKeyDetailsForAI, processSchemeDocumentPdf } from './services/pdfProcessingService.js';
-import { generate_text_audio, sanitizeTeluguSpeechText } from './services/audioService.js';
-
-let firebaseConfig = {};
-try {
-  const configContent = fs.readFileSync(path.resolve('./firebase-applet-config.json'), 'utf8');
-  firebaseConfig = JSON.parse(configContent);
-} catch (e) {
-  console.log("Firebase config not found.");
-}
-
-let dbAdmin = null;
-if (firebaseConfig.projectId && getApps().length === 0) {
-  const app = initializeApp(firebaseConfig);
-  dbAdmin = getFirestore(app, firebaseConfig.firestoreDatabaseId || '(default)');
-} else if (getApps().length > 0) {
-  dbAdmin = getFirestore(getApp(), firebaseConfig.firestoreDatabaseId || '(default)');
-}
+import { extractTextFromPdf, processSchemeDocumentPdf } from './services/pdfProcessingService.js';
+import { generate_text_audio } from './services/audioService.js';
+import { getGeminiClient } from './services/aiService.js';
+import { getCache, setCache, flushSchemeCache, initCache, closeCache } from './services/cacheService.js';
+import {
+  isFirestoreAvailable,
+  listCollectionDocs,
+  getDocById,
+  setDocById,
+  addDocToCollection,
+  countCollectionDocs,
+} from './services/dbService.js';
+import {
+  escapeHtml,
+  sanitizeHttpUrl,
+  validateExternalPortalUrl,
+  isAllowedUploadType,
+  validateUploadMagicBytes,
+  sanitizeTtsVoice,
+} from './services/securityUtils.js';
+import { createAdminRouter } from './routes/adminRoutes.js';
+import { createFacilityRouter } from './routes/facilityRoutes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Multi-Tier Redis & In-Memory Cache Engine
-let redisUrl = 'redis://localhost:6379';
-if (process.env.REDIS_URL && process.env.REDIS_URL.startsWith('redis')) {
-  redisUrl = process.env.REDIS_URL.trim();
-}
-
-const redisClient = createClient({
-  url: redisUrl,
-  socket: {
-    reconnectStrategy: (retries) => Math.min(retries * 100, 3000),
-    connectTimeout: 2000,
-  }
-});
-
-let isRedisConnected = false;
-const memoryCache = new Map();
-const MEMORY_CACHE_MAX = 5000;
-
-redisClient.on('error', () => {
-  isRedisConnected = false;
-});
-
-redisClient.on('connect', () => {
-  isRedisConnected = true;
-  console.log('✅ Connected to Redis cache service.');
-});
-
-redisClient.on('ready', () => {
-  isRedisConnected = true;
-});
-
-redisClient.on('end', () => {
-  isRedisConnected = false;
-});
-
-redisClient.connect().catch(() => {
-  console.log('ℹ️ Redis standalone server not reached; using in-memory high-speed LRU fallback cache.');
-});
-
-async function getCache(key) {
-  // 1. Check in-memory fast tier (0ms latency)
-  const mem = memoryCache.get(key);
-  if (mem) {
-    if (mem.expiresAt && Date.now() > mem.expiresAt) {
-      memoryCache.delete(key);
-    } else {
-      return mem.value;
-    }
-  }
-
-  // 2. Check Redis tier
-  if (isRedisConnected) {
-    try {
-      const val = await redisClient.get(key);
-      if (val) {
-        const parsed = JSON.parse(val);
-        // Backfill memory tier
-        if (memoryCache.size < MEMORY_CACHE_MAX) {
-          memoryCache.set(key, { value: parsed, expiresAt: Date.now() + 60000 });
-        }
-        return parsed;
-      }
-    } catch (e) {
-      return null;
-    }
-  }
-  return null;
-}
-
-async function setCache(key, value, exp = 3600) {
-  // 1. Set in memory tier
-  if (memoryCache.size >= MEMORY_CACHE_MAX) {
-    const firstKey = memoryCache.keys().next().value;
-    if (firstKey) memoryCache.delete(firstKey);
-  }
-  memoryCache.set(key, { value, expiresAt: Date.now() + (exp * 1000) });
-
-  // 2. Set in Redis tier
-  if (isRedisConnected) {
-    try {
-      await redisClient.set(key, JSON.stringify(value), { EX: exp });
-    } catch (e) {}
-  }
-}
-
-async function delCache(key) {
-  memoryCache.delete(key);
-  if (isRedisConnected) {
-    try {
-      await redisClient.del(key);
-    } catch (e) {}
-  }
-}
-
-async function flushSchemeCache() {
-  memoryCache.clear();
-  if (isRedisConnected) {
-    try {
-      const keys = await redisClient.keys('scheme:*');
-      if (keys && keys.length > 0) {
-        await redisClient.del(keys);
-      }
-      const facKeys = await redisClient.keys('facilities:*');
-      if (facKeys && facKeys.length > 0) {
-        await redisClient.del(facKeys);
-      }
-    } catch (e) {}
-  }
-}
-
 const app = express();
-const PORT = 3000;
-const HOST = '0.0.0.0';
+const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
+const HOST = process.env.HOST || process.env.SERVER_HOST || '0.0.0.0';
+const isProduction = process.env.NODE_ENV === 'production';
 
-// Setup view engine
+// Disable Express stack fingerprinting
+app.disable('x-powered-by');
+
+// Setup view engine & proxy trust
 app.set('views', path.join(__dirname, 'views'));
 app.set('view engine', 'ejs');
-app.set('trust proxy', 1);
+const rawProxyTrust = (process.env.TRUSTED_PROXIES || '1').trim();
+const proxyTrust = rawProxyTrust === 'true'
+  ? true
+  : rawProxyTrust === 'false'
+    ? false
+    : Number.isFinite(Number(rawProxyTrust))
+      ? Number(rawProxyTrust)
+      : 1;
+app.set('trust proxy', proxyTrust);
 
-// Setup middleware
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+// Security HTTP headers (configured to allow inline EJS scripts, Leaflet OSM tiles, and Google Fonts)
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'"],
+        scriptSrcAttr: ["'unsafe-inline'"],
+        styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+        fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+        imgSrc: ["'self'", 'data:', 'blob:', 'https://*.tile.openstreetmap.org', 'https://tile.openstreetmap.org'],
+        connectSrc: ["'self'"],
+        mediaSrc: ["'self'", 'blob:', 'data:'],
+        frameSrc: ["'self'"],
+        frameAncestors: ["'self'"],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+        upgradeInsecureRequests: null,
+      },
+    },
+    crossOriginEmbedderPolicy: false,
+    hsts: isProduction ? { maxAge: 15552000, includeSubDomains: true } : false,
+  })
+);
+
+// Explicit CORS policy
+const allowedCorsOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+if (!isProduction) {
+  allowedCorsOrigins.push(`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`);
+}
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || allowedCorsOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      const err = new Error('Origin not allowed by CORS policy.');
+      err.status = 403;
+      return callback(err);
+    },
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    credentials: true,
+    optionsSuccessStatus: 204,
+  })
+);
+
+// Rate Limiters
+function parseRateLimit(envName, fallbackMax) {
+  const val = Number(process.env[envName]);
+  return Number.isFinite(val) && val > 0 ? Math.floor(val) : fallbackMax;
+}
+
+function createLimiter(envName, fallbackMax, windowMs = 60 * 1000, message = 'Too many requests, please try again later.') {
+  return rateLimit({
+    windowMs,
+    max: parseRateLimit(envName, fallbackMax),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: () => process.env.DISABLE_RATE_LIMIT === 'true',
+    message: { error: message },
+  });
+}
+
+const defaultApiLimiter = createLimiter('RATELIMIT_DEFAULT', 120, 60 * 1000);
+const chatLimiter = createLimiter('RATELIMIT_CHAT', 30, 60 * 1000);
+const simplifyLimiter = createLimiter('RATELIMIT_SIMPLIFY', 20, 60 * 1000);
+const feedbackLimiter = createLimiter('RATELIMIT_FEEDBACK', 30, 60 * 1000);
+const reportLimiter = createLimiter('RATELIMIT_REPORT', 20, 60 * 1000);
+const adminLoginLimiter = createLimiter('RATELIMIT_ADMIN_LOGIN', 10, 15 * 60 * 1000, 'Too many login attempts, please try again later.');
+
+app.use('/api/', defaultApiLimiter);
+
+// Body parsers with bounded payload limits (file uploads use multer)
+app.use(express.json({ limit: '256kb' }));
+app.use(express.urlencoded({ extended: false, limit: '256kb' }));
 app.use(cookieParser());
+
+// Hardened session configuration
+const configuredSessionSecret = (process.env.SESSION_SECRET || process.env.SECRET_KEY || '').trim();
+if (isProduction && !configuredSessionSecret) {
+  throw new Error('SESSION_SECRET or SECRET_KEY environment variable is required in production.');
+}
+if (!configuredSessionSecret && process.env.NODE_ENV !== 'test') {
+  console.warn('⚠️ SESSION_SECRET is unset; generating ephemeral per-process session secret.');
+}
+const sessionSecret = configuredSessionSecret || crypto.randomBytes(32).toString('hex');
+
 app.use(
   session({
-    secret: process.env.SECRET_KEY || 'smartgov-session-secret-key-2026',
+    name: 'smartgov.sid',
+    secret: sessionSecret,
     resave: false,
-    saveUninitialized: true,
+    saveUninitialized: false,
     cookie: {
-      secure: false, // Allows session to work across both http and https proxied environments
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.COOKIE_SECURE === 'true' ? true : (isProduction ? 'auto' : false),
       maxAge: 24 * 60 * 60 * 1000,
     },
   })
@@ -181,20 +177,16 @@ app.get('/manifest.webmanifest', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'manifest.webmanifest'));
 });
 
-// Upload configuration for PDF and Scanned Document simplification (20MB limit)
+// Upload configuration for PDF and Scanned Document simplification (20MB limit, strict MIME + extension check)
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 20 * 1024 * 1024 }, // 20MB limit
+  limits: {
+    fileSize: 20 * 1024 * 1024,
+    files: 1,
+    fields: 10,
+  },
   fileFilter: (req, file, cb) => {
-    const allowedMimes = [
-      'application/pdf',
-      'image/jpeg',
-      'image/png',
-      'image/webp',
-      'image/tiff',
-      'image/bmp'
-    ];
-    if (allowedMimes.includes(file.mimetype) || file.originalname.match(/\.(pdf|jpg|jpeg|png|webp|tif|tiff|bmp)$/i)) {
+    if (isAllowedUploadType(file.mimetype, file.originalname)) {
       cb(null, true);
     } else {
       cb(new Error('INVALID_FILE_TYPE'));
@@ -207,6 +199,18 @@ const DATA_DIR = path.join(__dirname, 'data');
 const schemes = {};
 let schemeNames = [];
 const slugToScheme = {};
+const allowedPortalHosts = new Set();
+
+function registerSchemePortalHost(sData) {
+  for (const rawUrl of [sData?.official_website, sData?.source_url]) {
+    const safe = sanitizeHttpUrl(rawUrl);
+    if (safe) {
+      try {
+        allowedPortalHosts.add(new URL(safe).hostname.toLowerCase());
+      } catch {}
+    }
+  }
+}
 
 function generateSlug(name) {
   const h = crypto.createHash('sha256').update(name).digest('hex').slice(0, 6);
@@ -223,13 +227,13 @@ function generateSlug(name) {
  * Robust scheme resolver matching direct keys, slugs, names, aliases, or Telugu titles
  */
 function findScheme(identifier) {
-  if (!identifier) return null;
-  const rawId = String(identifier).trim();
+  if (!identifier || typeof identifier !== 'string') return null;
+  const rawId = identifier.trim();
   // 1. Direct map key
-  if (schemes[rawId]) return { name: rawId, data: schemes[rawId] };
+  if (Object.hasOwn(schemes, rawId)) return { name: rawId, data: schemes[rawId] };
 
   // 2. Direct slug lookup
-  if (slugToScheme[rawId] && schemes[slugToScheme[rawId]]) {
+  if (Object.hasOwn(slugToScheme, rawId) && Object.hasOwn(schemes, slugToScheme[rawId])) {
     return { name: slugToScheme[rawId], data: schemes[slugToScheme[rawId]] };
   }
 
@@ -280,6 +284,7 @@ function loadSchemesData() {
                 sData.voice_url = '/public/audio/' + sData.slug + '.mp3';
                 schemes[sName] = sData;
                 slugToScheme[sData.slug] = sName;
+                registerSchemePortalHost(sData);
               }
             }
           }
@@ -386,7 +391,6 @@ async function prewarmCache() {
 
 loadSchemesData();
 loadFacilitiesData();
-setTimeout(() => prewarmCache(), 500);
 
 // Cache for pre-aggregated schemes analytics summary
 let cachedSchemesSummary = null;
@@ -513,18 +517,18 @@ function invalidateSchemesCache() {
 }
 
 async function syncSchemesFromFirestore() {
-  if (!dbAdmin) return;
+  if (!isFirestoreAvailable()) return;
   try {
-    const snap = await getDocs(collection(dbAdmin, 'schemes'));
+    const docs = await listCollectionDocs('schemes', { limitCount: 500 });
     let fsCount = 0;
-    snap.forEach((docSnap) => {
-      const data = docSnap.data();
+    docs.forEach((data) => {
       if (data && data.scheme_name && !schemes[data.scheme_name]) {
         const sName = data.scheme_name;
         data.slug = data.id || generateSlug(sName);
         data.voice_url = '/public/audio/' + data.slug + '.mp3';
         schemes[sName] = data;
         slugToScheme[data.slug] = sName;
+        registerSchemePortalHost(data);
         fsCount++;
       }
     });
@@ -537,7 +541,6 @@ async function syncSchemesFromFirestore() {
     console.warn('Could not sync schemes from Firestore:', err.message);
   }
 }
-syncSchemesFromFirestore();
 
 // Load Dummy/Preloaded Feedback and Grievance Data for Analytics
 let initialFeedbackList = [];
@@ -571,13 +574,13 @@ function logRequest(schemeName, source) {
   const id = crypto.randomUUID();
   const docData = {
     id,
-    scheme_name: schemeName,
-    source,
+    scheme_name: String(schemeName || '').slice(0, 200),
+    source: String(source || '').slice(0, 60),
     timestamp: new Date().toISOString(),
   };
   db.requests.push(docData);
-  if (dbAdmin) {
-    setDoc(doc(dbAdmin, 'requests', id), docData).catch(err => console.error("Firebase err:", err));
+  if (isFirestoreAvailable()) {
+    setDocById('requests', id, docData, true).catch((err) => console.error('Firebase err:', err.message));
   }
   return id;
 }
@@ -588,26 +591,26 @@ async function saveFeedback(requestId, rating, comment = '') {
   const reqMemory = db.requests.find((r) => String(r.id) === String(requestId));
   if (reqMemory) {
     scheme_name = reqMemory.scheme_name;
-  } else if (dbAdmin) {
+  } else if (isFirestoreAvailable() && requestId) {
     try {
-      const reqDoc = await getDoc(doc(dbAdmin, 'requests', String(requestId)));
-      if (reqDoc.exists) {
-        scheme_name = reqDoc.data().scheme_name;
+      const reqData = await getDocById('requests', String(requestId));
+      if (reqData?.scheme_name) {
+        scheme_name = reqData.scheme_name;
       }
-    } catch(e) {}
+    } catch {}
   }
-  
+
   const docData = {
     id,
-    request_id: requestId,
+    request_id: String(requestId || '').slice(0, 120),
     scheme_name: scheme_name || 'Unknown',
     rating: Number(rating) || 0,
-    comment,
+    comment: String(comment || '').slice(0, 2000),
     timestamp: new Date().toISOString(),
   };
   db.feedback.push(docData);
-  if (dbAdmin) {
-    await setDoc(doc(dbAdmin, 'feedback', id), docData).catch(err => console.error("Firebase err:", err));
+  if (isFirestoreAvailable()) {
+    await setDocById('feedback', id, docData, true).catch((err) => console.error('Firebase err:', err.message));
   }
   return id;
 }
@@ -619,20 +622,16 @@ async function getDashboardMetrics() {
   let totalShares = db.whatsappShares.length;
   let avgRating = 0;
 
-  if (dbAdmin) {
+  if (isFirestoreAvailable()) {
     try {
-      const [reqSnap, fbSnap, shareSnap, staffSnap, allFbSnap] = await Promise.all([
-        getCountFromServer(collection(dbAdmin, 'requests')),
-        getCountFromServer(collection(dbAdmin, 'feedback')),
-        getCountFromServer(collection(dbAdmin, 'whatsappShares')),
-        getCountFromServer(collection(dbAdmin, 'staffFeedback')),
-        getDocs(collection(dbAdmin, 'feedback'))
+      const [fsReqCount, fsFbCount, fsShareCount, fsStaffCount, allFbDocs] = await Promise.all([
+        countCollectionDocs('requests'),
+        countCollectionDocs('feedback'),
+        countCollectionDocs('whatsappShares'),
+        countCollectionDocs('staffFeedback'),
+        listCollectionDocs('feedback', { limitCount: 500 }),
       ]);
-      const fsReqCount = reqSnap.data().count;
-      const fsFbCount = fbSnap.data().count;
-      const fsShareCount = shareSnap.data().count;
-      const fsStaffCount = staffSnap.data().count;
-      
+
       totalRequests = Math.max(fsReqCount, db.requests.length, 285);
       totalFeedback = Math.max(fsFbCount, db.feedback.length, 28);
       totalShares = Math.max(fsShareCount, db.whatsappShares.length, 52);
@@ -640,15 +639,13 @@ async function getDashboardMetrics() {
 
       let sum = 0;
       let count = 0;
-      allFbSnap.forEach(d => {
-        const r = d.data().rating;
-        if (typeof r === 'number' && r > 0) {
-          sum += r;
+      allFbDocs.forEach((d) => {
+        if (typeof d.rating === 'number' && d.rating > 0) {
+          sum += d.rating;
           count++;
         }
       });
-      // Also combine in-memory reviews to keep average satisfaction high and accurate
-      db.feedback.forEach(f => {
+      db.feedback.forEach((f) => {
         if (typeof f.rating === 'number' && f.rating > 0) {
           sum += f.rating;
           count++;
@@ -658,7 +655,9 @@ async function getDashboardMetrics() {
       if (count > 0) {
         avgRating = Number((sum / count).toFixed(1));
       }
-    } catch (e) { console.error('Firebase count error:', e); }
+    } catch (e) {
+      console.error('Firebase count error:', e.message);
+    }
   }
 
   if (totalFeedback > 0 && avgRating === 0) {
@@ -679,32 +678,35 @@ async function getSchemeStats() {
   const ratings = {};
   const ratingCounts = {};
 
-  if (dbAdmin) {
+  if (isFirestoreAvailable()) {
     try {
-      const reqs = await getDocs(collection(dbAdmin, 'requests'));
-      reqs.forEach(d => {
-        const data = d.data();
-        counts[data.scheme_name] = (counts[data.scheme_name] || 0) + 1;
+      const [reqs, fbs] = await Promise.all([
+        listCollectionDocs('requests', { limitCount: 1000 }),
+        listCollectionDocs('feedback', { limitCount: 1000 }),
+      ]);
+      reqs.forEach((data) => {
+        if (data.scheme_name) {
+          counts[data.scheme_name] = (counts[data.scheme_name] || 0) + 1;
+        }
       });
-      const fbs = await getDocs(collection(dbAdmin, 'feedback'));
-      fbs.forEach(d => {
-        const data = d.data();
-        if (data.scheme_name && data.scheme_name !== 'Unknown') {
+      fbs.forEach((data) => {
+        if (data.scheme_name && data.scheme_name !== 'Unknown' && typeof data.rating === 'number') {
           ratings[data.scheme_name] = (ratings[data.scheme_name] || 0) + data.rating;
           ratingCounts[data.scheme_name] = (ratingCounts[data.scheme_name] || 0) + 1;
         }
       });
-    } catch (e) { console.error('Firebase stats fetch error:', e); }
+    } catch (e) {
+      console.error('Firebase stats fetch error:', e.message);
+    }
   }
 
-  // Populate from in-memory if empty or supplement
   if (Object.keys(counts).length === 0) {
-    db.requests.forEach(r => {
+    db.requests.forEach((r) => {
       counts[r.scheme_name] = (counts[r.scheme_name] || 0) + 1;
     });
   }
   if (Object.keys(ratings).length === 0) {
-    db.feedback.forEach(f => {
+    db.feedback.forEach((f) => {
       if (f.scheme_name && f.scheme_name !== 'Unknown') {
         ratings[f.scheme_name] = (ratings[f.scheme_name] || 0) + f.rating;
         ratingCounts[f.scheme_name] = (ratingCounts[f.scheme_name] || 0) + 1;
@@ -722,35 +724,6 @@ async function getSchemeStats() {
   }
   result.sort((a, b) => b.count - a.count);
   return result;
-}
-
-// Distance Calculation Helper (Haversine)
-function calculateDistance(lat1, lon1, lat2, lon2) {
-  const toRad = (v) => (v * Math.PI) / 180;
-  const R = 6371; // km
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return c * R;
-}
-
-// Gemini AI Client Helper
-function getGeminiClient() {
-  const apiKey = process.env.GEMINI_API_KEY ? process.env.GEMINI_API_KEY.trim() : '';
-  if (apiKey) {
-    return new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return null;
 }
 
 // Chat Grounding & Keyword Matching
@@ -972,9 +945,10 @@ app.get('/qr/:slug.png', async (req, res) => {
     return res.status(404).send('Scheme not found');
   }
 
-  const host = req.get('host') || 'localhost:3000';
-  const protocol = req.protocol || 'http';
-  const targetUrl = `${protocol}://${host}/scheme/${slug}`;
+  const rawHost = req.get('host') || `localhost:${PORT}`;
+  const safeHost = /^[a-zA-Z0-9.:-]+$/.test(rawHost) ? rawHost : `localhost:${PORT}`;
+  const protocol = req.protocol === 'https' ? 'https' : 'http';
+  const targetUrl = `${protocol}://${safeHost}/scheme/${encodeURIComponent(slug)}`;
 
   try {
     const pngBuffer = await QRCode.toBuffer(targetUrl, {
@@ -1094,51 +1068,76 @@ app.get('/api/schemes', async (req, res) => {
   res.json(schemes);
 });
 
-// Dedicated proxy endpoint for viewing official government portals inside present tab iframe
+// Dedicated SSRF-hardened proxy endpoint for viewing official government portals inside present tab iframe
 app.get('/api/proxy-portal', async (req, res) => {
   const targetUrl = req.query.url;
   const isEn = req.query.lang === 'en';
-  if (!targetUrl || typeof targetUrl !== 'string' || !targetUrl.startsWith('http')) {
-    return res.status(400).send('Invalid or missing URL parameter');
+  const validation = await validateExternalPortalUrl(typeof targetUrl === 'string' ? targetUrl : '', {
+    allowedHosts: allowedPortalHosts,
+  });
+
+  if (!validation.ok) {
+    return res.status(403).send(validation.reason || 'Target URL is not permitted');
   }
 
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(targetUrl);
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      return res.status(400).send('Invalid protocol');
-    }
-  } catch (e) {
-    return res.status(400).send('Invalid URL format');
-  }
+  let parsedUrl = validation.url;
 
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 7000);
+    const requestHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9,te;q=0.8',
+      'Cache-Control': 'no-cache',
+    };
 
-    const proxyRes = await fetch(targetUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9,te;q=0.8',
-        'Cache-Control': 'no-cache'
-      },
-      signal: controller.signal
+    let proxyRes = await fetch(parsedUrl.href, {
+      headers: requestHeaders,
+      redirect: 'manual',
+      signal: controller.signal,
     });
+
+    // Follow at most 1 validated redirect to an allowlisted public target
+    if (proxyRes.status >= 300 && proxyRes.status < 400) {
+      const loc = proxyRes.headers.get('location');
+      if (!loc) {
+        clearTimeout(timeout);
+        throw new Error('Empty redirect target');
+      }
+      const nextUrl = new URL(loc, parsedUrl.href).href;
+      const nextCheck = await validateExternalPortalUrl(nextUrl, { allowedHosts: allowedPortalHosts });
+      if (!nextCheck.ok) {
+        clearTimeout(timeout);
+        return res.status(403).send(nextCheck.reason || 'Redirect target is not permitted');
+      }
+      parsedUrl = nextCheck.url;
+      proxyRes = await fetch(parsedUrl.href, {
+        headers: requestHeaders,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    }
     clearTimeout(timeout);
 
+    if (!proxyRes.ok) {
+      throw new Error(`Upstream HTTP ${proxyRes.status}`);
+    }
+
     const contentType = proxyRes.headers.get('content-type') || 'text/html';
+    const rawBuf = Buffer.from(await proxyRes.arrayBuffer());
+    const MAX_PROXY_BYTES = 5 * 1024 * 1024;
+    if (rawBuf.length > MAX_PROXY_BYTES) {
+      throw new Error('Upstream response exceeds proxy size limit');
+    }
 
-    // Strip frame restriction headers
     res.removeHeader('X-Frame-Options');
-    res.removeHeader('Content-Security-Policy');
-    res.removeHeader('X-Content-Type-Options');
-    res.setHeader('X-Frame-Options', 'ALLOWALL');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
 
-    if (contentType.includes('text/html')) {
-      let bodyHtml = await proxyRes.text();
-      // Inject <base href="..."> into <head> so relative assets and paths load properly
-      const baseTag = `<base href="${targetUrl}">`;
+    if (contentType.toLowerCase().includes('text/html')) {
+      let bodyHtml = rawBuf.toString('utf8');
+      const baseTag = `<base href="${escapeHtml(parsedUrl.href)}">`;
       if (bodyHtml.includes('<head>')) {
         bodyHtml = bodyHtml.replace('<head>', `<head>${baseTag}`);
       } else if (bodyHtml.includes('<HEAD>')) {
@@ -1148,20 +1147,18 @@ app.get('/api/proxy-portal', async (req, res) => {
       }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       return res.send(bodyHtml);
-    } else {
-      res.setHeader('Content-Type', contentType);
-      const buffer = await proxyRes.arrayBuffer();
-      return res.send(Buffer.from(buffer));
     }
+
+    res.setHeader('Content-Type', contentType);
+    return res.send(rawBuf);
   } catch (err) {
-    // If the government portal firewall, state intranet, or SSL blocks server-side proxy,
-    // deliver a clean, responsive in-frame fallback page that lets user open it directly in tab
     res.removeHeader('X-Frame-Options');
-    res.setHeader('X-Frame-Options', 'ALLOWALL');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    const safeUrl = targetUrl.replace(/"/g, '&quot;');
-    const hostname = parsedUrl.hostname;
-    
+    const safeUrl = escapeHtml(parsedUrl.href);
+    const hostname = escapeHtml(parsedUrl.hostname);
+
     return res.send(`
       <!DOCTYPE html>
       <html lang="${isEn ? 'en' : 'te'}">
@@ -1284,7 +1281,7 @@ app.get('/api/proxy-portal', async (req, res) => {
           <span class="url-chip">🔒 ${hostname}</span>
           <p>${isEn ? 'This official government health department website has strict firewall security and can be accessed directly in your browser. Click below to enter the portal:' : 'ఈ అధికారిక ప్రభుత్వ ఆరోగ్య శాఖ వెబ్‌సైట్ ప్రత్యేక భద్రతా రక్షణ కలిగి ఉంది. పోర్టల్‌ను నేరుగా తెరవడానికి క్రింది బటన్ నొక్కండి:'}</p>
           <div class="action-group">
-            <a href="${safeUrl}" target="_top" class="btn-portal">
+            <a href="${safeUrl}" target="_top" rel="noopener noreferrer" class="btn-portal">
               🌐 ${isEn ? 'Open Government Portal Now' : 'అధికారిక వెబ్‌సైట్‌లోకి వెళ్లండి'}
             </a>
             <button type="button" class="btn-back-guide" onclick="if(window.parent && window.parent.closeInAppPortal){window.parent.closeInAppPortal();}else{history.back();}">
@@ -1394,15 +1391,7 @@ app.get('/api/schemes/batch', async (req, res) => {
   res.json(responseData);
 });
 
-app.post('/api/schemes/refresh', async (req, res) => {
-  loadSchemesData();
-  await syncSchemesFromFirestore();
-  invalidateSchemesCache();
-  await flushSchemeCache();
-  await prewarmCache();
-  const summary = computeSchemesSummary();
-  res.json({ success: true, schemes_count: schemeNames.length, summary });
-});
+// /api/schemes/refresh is mounted alongside adminRouter with requireAdmin protection
 
 // Validator to ensure uploaded document is a genuine government health/welfare scheme
 function validateIsGovernmentHealthScheme(text = '', filename = '') {
@@ -1462,8 +1451,10 @@ function validateIsGovernmentHealthScheme(text = '', filename = '') {
 // Helper function: Tesseract.js OCR Engine for scanned images and image-based PDFs
 async function runTesseractOCR(fileBuffer) {
   try {
+    const cacheDir = path.join(os.tmpdir(), 'smartgov-tesseract-cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
     const Tesseract = await import('tesseract.js');
-    const tessPromise = Tesseract.default.recognize(fileBuffer, 'eng');
+    const tessPromise = Tesseract.default.recognize(fileBuffer, 'eng', { cachePath: cacheDir });
     const tessTimeout = new Promise((_, rej) => setTimeout(() => rej(new Error('TESS_TIMEOUT')), 6000));
     const { data: { text } } = await Promise.race([tessPromise, tessTimeout]);
     return (text || '').trim();
@@ -1475,47 +1466,55 @@ async function runTesseractOCR(fileBuffer) {
 
 // Formatted PDF Document Download Endpoint with official scheme source links
 app.get(['/api/download-scheme-pdf', '/download-scheme-pdf'], (req, res) => {
-  const schemeName = (req.query.scheme_name || req.query.name || '').trim();
-  const lang = req.query.lang || 'te';
+  const schemeName = typeof req.query.scheme_name === 'string'
+    ? req.query.scheme_name.trim()
+    : (typeof req.query.name === 'string' ? req.query.name.trim() : '');
+  const lang = req.query.lang === 'en' ? 'en' : 'te';
   const isEn = lang === 'en';
 
-  let matched = null;
-  if (schemeName) {
-    matched = catalogData.schemes.find(s => 
-      (s.scheme_name && s.scheme_name.toLowerCase() === schemeName.toLowerCase()) || 
-      (s.telugu_name && s.telugu_name.toLowerCase() === schemeName.toLowerCase())
-    );
-  }
+  const resolved = schemeName ? findScheme(schemeName) : null;
+  const matched = resolved?.data || (schemeNames.length > 0 ? schemes[schemeNames[0]] : null);
   if (!matched) {
-    matched = catalogData.schemes[0];
+    return res.status(404).json({ error: 'Scheme not found.' });
   }
 
-  const title = isEn ? (matched.scheme_name || schemeName) : (matched.telugu_name || matched.scheme_name || schemeName);
-  const altTitle = isEn ? (matched.telugu_name || '') : (matched.scheme_name || '');
-  const sourceUrl = matched.official_website || matched.source_url || 'https://ysraarogyasri.ap.gov.in';
-  const level = matched.level || 'Andhra Pradesh';
-  const category = matched.category || (isEn ? 'Healthcare Welfare Scheme' : 'ఆరోగ్య సంక్షేమ పథకం');
-  
-  const elig = isEn 
+  const resolvedName = resolved?.name || schemeNames[0] || schemeName;
+  const rawTitle = isEn ? (matched.scheme_name || resolvedName) : (matched.telugu_name || matched.scheme_name || resolvedName);
+  const rawAltTitle = isEn ? (matched.telugu_name || '') : (matched.scheme_name || resolvedName);
+  const rawSourceUrl = sanitizeHttpUrl(matched.official_website || matched.source_url, 'https://ysraarogyasri.ap.gov.in');
+  const rawLevel = matched.level || 'Andhra Pradesh';
+  const rawCategory = matched.category || (isEn ? 'Healthcare Welfare Scheme' : 'ఆరోగ్య సంక్షేమ పథకం');
+
+  const rawElig = isEn
     ? (matched.simplified?.eligibility || matched.english_description || 'Resident families of Andhra Pradesh with valid Rice Card or annual family income below state limit.')
     : (matched.telugu?.eligibility || matched.telugu_description || 'ఆంధ్రప్రదేశ్ రాష్ట్ర నివాసితులు, చెల్లుబాటు అయ్యే వైట్ రేషన్ / బియ్యం కార్డు ఉన్న కుటుంబాలు.');
 
-  const benefits = isEn
+  const rawBenefits = isEn
     ? (matched.simplified?.benefits || 'Cashless hospitalization, surgery, and free diagnostic tests in empanelled network hospitals.')
     : (matched.telugu?.benefits || 'నెట్‌వర్క్ ఆసుపత్రులలో ఉచిత నగదు రహిత చికిత్స, శస్త్రచికిత్సలు మరియు ఉచిత వైద్య పరీక్షలు.');
 
-  const steps = isEn
+  const rawSteps = isEn
     ? (matched.simplified?.steps || '1. Visit nearest Grama/Ward Sachivalayam or Network Hospital.\n2. Present Aadhaar & Rice Card at Aarogya Mithra desk.\n3. Get electronic pre-authorization for cashless treatment.')
     : (matched.telugu?.steps || '1. సమీప గ్రామ/వార్డు సచివాలయం లేదా ఆరోగ్యశ్రీ నెట్‌వర్క్ ఆసుపత్రిని సందర్శించండి.\n2. ఆరోగ్య మిత్ర హెల్ప్ డెస్క్ వద్ద ఆధార్ మరియు రేషన్ కార్డును చూపించండి.\n3. ఉచితంగా ఈ-ప్రీఆథరైజేషన్ పొంది నగదు రహిత చికిత్స ప్రారంభించండి.');
 
   const docsList = [
     isEn ? 'Aadhaar Card (Beneficiary / Patient)' : 'లబ్ధిదారుని ఆధార్ కార్డు',
     isEn ? 'Rice Card / White Ration Card / Health Card' : 'బియ్యం కార్డు / తెల్ల రేషన్ కార్డు / ఆరోగ్య కార్డు',
-    isEn ? 'Doctor Referral / Hospital Admission Slip' : 'వైద్యుల రిఫరల్ / ఆసుపత్రి అడ్మిషన్ పత్రం'
+    isEn ? 'Doctor Referral / Hospital Admission Slip' : 'వైద్యుల రిఫరల్ / ఆసుపత్రి అడ్మిషన్ పత్రం',
   ];
 
-  const contact = matched.telugu?.contact_office || matched.contact_office || (isEn ? 'Grama/Ward Sachivalayam, Network Hospitals, Toll-Free 104 / 1902' : 'గ్రామ/వార్డు సచివాలయం, నెట్‌వర్క్ ఆసుపత్రులు, టోల్ ఫ్రీ 104 / 1902');
+  const rawContact = matched.telugu?.contact_office || matched.contact_office || (isEn ? 'Grama/Ward Sachivalayam, Network Hospitals, Toll-Free 104 / 1902' : 'గ్రామ/వార్డు సచివాలయం, నెట్‌వర్క్ ఆసుపత్రులు, టోల్ ఫ్రీ 104 / 1902');
   const printDate = new Date().toLocaleDateString(isEn ? 'en-IN' : 'te-IN', { year: 'numeric', month: 'long', day: 'numeric' });
+
+  const title = escapeHtml(rawTitle);
+  const altTitle = escapeHtml(rawAltTitle);
+  const sourceUrl = escapeHtml(rawSourceUrl);
+  const level = escapeHtml(rawLevel);
+  const category = escapeHtml(rawCategory);
+  const elig = escapeHtml(rawElig);
+  const benefits = escapeHtml(rawBenefits);
+  const steps = escapeHtml(rawSteps);
+  const contact = escapeHtml(rawContact);
 
   const html = `<!DOCTYPE html>
 <html lang="${lang}">
@@ -1550,10 +1549,7 @@ app.get(['/api/download-scheme-pdf', '/download-scheme-pdf'], (req, res) => {
             padding-bottom: 16px;
             margin-bottom: 20px;
         }
-        .header-seal {
-            font-size: 32px;
-            margin-bottom: 4px;
-        }
+        .header-seal { font-size: 32px; margin-bottom: 4px; }
         .header-sub {
             font-size: 9pt;
             font-weight: 800;
@@ -1561,12 +1557,7 @@ app.get(['/api/download-scheme-pdf', '/download-scheme-pdf'], (req, res) => {
             letter-spacing: 0.08em;
             text-transform: uppercase;
         }
-        .header-main {
-            font-size: 14pt;
-            font-weight: 800;
-            color: #0f172a;
-            margin-top: 2px;
-        }
+        .header-main { font-size: 14pt; font-weight: 800; color: #0f172a; margin-top: 2px; }
         .title-box {
             background: linear-gradient(135deg, #f0f9ff 0%, #e0f2fe 100%);
             border: 1px solid #bae6fd;
@@ -1574,23 +1565,9 @@ app.get(['/api/download-scheme-pdf', '/download-scheme-pdf'], (req, res) => {
             padding: 16px;
             margin-bottom: 20px;
         }
-        .title-text {
-            font-size: 16pt;
-            font-weight: 800;
-            color: #0369a1;
-            margin: 0 0 4px 0;
-        }
-        .alt-title {
-            font-size: 11pt;
-            color: #475569;
-            font-weight: 600;
-        }
-        .badge-row {
-            display: flex;
-            gap: 10px;
-            flex-wrap: wrap;
-            margin-top: 10px;
-        }
+        .title-text { font-size: 16pt; font-weight: 800; color: #0369a1; margin: 0 0 4px 0; }
+        .alt-title { font-size: 11pt; color: #475569; font-weight: 600; }
+        .badge-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
         .badge {
             background: #0284c7;
             color: #ffffff;
@@ -1625,13 +1602,8 @@ app.get(['/api/download-scheme-pdf', '/download-scheme-pdf'], (req, res) => {
             align-items: center;
             gap: 6px;
         }
-        .doc-checklist {
-            margin: 8px 0 0 0;
-            padding-left: 20px;
-        }
-        .doc-checklist li {
-            margin-bottom: 4px;
-        }
+        .doc-checklist { margin: 8px 0 0 0; padding-left: 20px; }
+        .doc-checklist li { margin-bottom: 4px; }
         .source-link-box {
             background: #eff6ff;
             border: 1.5px solid #60a5fa;
@@ -1639,19 +1611,8 @@ app.get(['/api/download-scheme-pdf', '/download-scheme-pdf'], (req, res) => {
             padding: 14px 18px;
             margin-top: 22px;
         }
-        .source-heading {
-            font-size: 10pt;
-            font-weight: 800;
-            color: #1e40af;
-            margin-bottom: 4px;
-        }
-        .source-url-text {
-            color: #2563eb;
-            font-weight: 700;
-            font-size: 10pt;
-            word-break: break-all;
-            text-decoration: underline;
-        }
+        .source-heading { font-size: 10pt; font-weight: 800; color: #1e40af; margin-bottom: 4px; }
+        .source-url-text { color: #2563eb; font-weight: 700; font-size: 10pt; word-break: break-all; text-decoration: underline; }
         .footer {
             margin-top: 24px;
             border-top: 1px solid #cbd5e1;
@@ -1679,8 +1640,8 @@ app.get(['/api/download-scheme-pdf', '/download-scheme-pdf'], (req, res) => {
     <div class="pdf-card">
         <div class="header">
             <div class="header-seal">🏛️</div>
-            <div class="header-sub">Government of Andhra Pradesh • Healthcare & Welfare Portal</div>
-            <div class="header-main">SmartGovAI Official Scheme Briefing & Document Checklist</div>
+            <div class="header-sub">Government of Andhra Pradesh • Healthcare &amp; Welfare Portal</div>
+            <div class="header-main">SmartGovAI Official Scheme Briefing &amp; Document Checklist</div>
         </div>
 
         <div class="title-box">
@@ -1689,7 +1650,7 @@ app.get(['/api/download-scheme-pdf', '/download-scheme-pdf'], (req, res) => {
             <div class="badge-row">
                 <span class="badge">📍 ${level}</span>
                 <span class="badge-outline">🏥 ${category}</span>
-                <span class="badge"> Verified Government Record</span>
+                <span class="badge">Verified Government Record</span>
             </div>
         </div>
 
@@ -1699,39 +1660,38 @@ app.get(['/api/download-scheme-pdf', '/download-scheme-pdf'], (req, res) => {
         </div>
 
         <div class="section-box">
-            <div class="section-heading">💊 ${isEn ? 'Key Benefits & Coverage' : 'పథకం ఉచిత ప్రయోజనాలు & చికిత్సలు'}</div>
+            <div class="section-heading">💊 ${isEn ? 'Key Benefits &amp; Coverage' : 'పథకం ఉచిత ప్రయోజనాలు &amp; చికిత్సలు'}</div>
             <div>${benefits}</div>
         </div>
 
         <div class="section-box">
             <div class="section-heading">📋 ${isEn ? 'Required Document Checklist' : 'అవసరమైన పత్రాల చెక్‌లిస్ట్'}</div>
             <ul class="doc-checklist">
-                ${docsList.map(d => `<li><strong>${d}</strong></li>`).join('')}
+                ${docsList.map((d) => `<li><strong>${escapeHtml(d)}</strong></li>`).join('')}
             </ul>
         </div>
 
         <div class="section-box">
-            <div class="section-heading">🚀 ${isEn ? 'How to Apply & Contact Desk' : 'దరఖాస్తు విధానం & సంప్రదించాల్సిన కార్యాలయం'}</div>
+            <div class="section-heading">🚀 ${isEn ? 'How to Apply &amp; Contact Desk' : 'దరఖాస్తు విధానం &amp; సంప్రదించాల్సిన కార్యాలయం'}</div>
             <div style="white-space: pre-line;">${steps}</div>
             <div style="margin-top: 8px; font-weight: 700; color: #0369a1;">📞 ${contact}</div>
         </div>
 
         <div class="source-link-box">
             <div class="source-heading">🌐 ${isEn ? 'Official Government Portal Source Link' : 'అధికారిక ప్రభుత్వ మూల వెబ్‌సైట్ లింక్'}:</div>
-            <a href="${sourceUrl}" target="_blank" class="source-url-text">${sourceUrl}</a>
+            <a href="${sourceUrl}" target="_blank" rel="noopener noreferrer" class="source-url-text">${sourceUrl}</a>
             <div style="font-size: 8pt; color: #475569; margin-top: 4px;">
                 ${isEn ? 'Direct link to government portal, G.O. guidelines, and network hospital empanelment.' : 'అధికారిక జిఒలు, ఆరోగ్యశ్రీ నెట్‌వర్క్ ఆసుపత్రుల జాబితా మరియు ప్రభుత్వ ఆదేశాలకు నేరుగా లింక్.'}
             </div>
         </div>
 
         <div class="footer">
-            <span> SmartGovAI Healthcare Advisor • AP State Portal</span>
-            <span>📅 Generated: ${printDate}</span>
+            <span>SmartGovAI Healthcare Advisor • AP State Portal</span>
+            <span>📅 Generated: ${escapeHtml(printDate)}</span>
         </div>
     </div>
 
     <script>
-        // Auto trigger print preview if requested
         if (window.location.search.indexOf('autoprint=true') !== -1) {
             window.onload = function() { setTimeout(function() { window.print(); }, 400); };
         }
@@ -1744,7 +1704,7 @@ app.get(['/api/download-scheme-pdf', '/download-scheme-pdf'], (req, res) => {
 });
 
 // Scheme Details and PDF / Scanned Image Document Simplification with OCR
-app.post('/simplify', (req, res, next) => {
+app.post('/simplify', simplifyLimiter, (req, res, next) => {
   upload.single('document')(req, res, (err) => {
     if (err) {
       if (err.code === 'LIMIT_FILE_SIZE') {
@@ -1757,7 +1717,7 @@ app.post('/simplify', (req, res, next) => {
           error: 'దయచేసి సరైన PDF లేదా ఇమేజ్ ఫైల్ (PDF, JPG, PNG, WebP) ను ఎంచుకోండి. (Please upload a valid PDF or Image document)'
         });
       }
-      return res.status(400).json({ error: `అప్‌లోడ్ లోపం: ${err.message}` });
+      return res.status(400).json({ error: 'Invalid upload request.' });
     }
     next();
   });
@@ -1765,9 +1725,15 @@ app.post('/simplify', (req, res, next) => {
   try {
     // 1. If uploaded document file (PDF, Scanned PDF, or Image)
     if (req.file) {
-      const consent = req.body.consent;
+      const consent = req.body?.consent;
       if (!consent || consent !== 'true') {
         return res.status(400).json({ error: 'Consent is required before uploading documents.' });
+      }
+
+      if (!validateUploadMagicBytes(req.file.buffer, req.file.mimetype)) {
+        return res.status(400).json({
+          error: 'అప్‌లోడ్ చేసిన ఫైల్ ఆకృతి చెల్లదు లేదా పాడైంది. (Invalid or corrupted file signature)',
+        });
       }
 
       const mimeType = req.file.mimetype || 'application/pdf';
@@ -1781,6 +1747,9 @@ app.post('/simplify', (req, res, next) => {
           const pdfRes = await extractTextFromPdf(req.file.buffer);
           extractedText = pdfRes.text || '';
         } catch (pdfErr) {
+          if (pdfErr.code === 'MAX_PDF_PAGES_EXCEEDED') {
+            return res.status(400).json({ error: pdfErr.message, error_code: pdfErr.code });
+          }
           console.warn('[server] pdf-parse extraction warning:', pdfErr.message);
         }
         // If extracted text has content, it is a text-based digital document
@@ -2128,17 +2097,31 @@ If it IS a valid healthcare/welfare scheme or medical document, extract the key 
 });
 
 // Chunk-based SSE stream for document upload processing
-app.post('/simplify-stream', (req, res, next) => {
+app.post('/simplify-stream', simplifyLimiter, (req, res, next) => {
   upload.single('document')(req, res, (err) => {
     if (err) {
       if (err.code === 'LIMIT_FILE_SIZE') {
         return res.status(400).json({ error: 'ఫైల్ పరిమాణం 20MB కంటే ఎక్కువగా ఉంది. దయచేసి 20MB లోపు ఉన్న PDF లేదా ఇమేజ్ ఫైల్‌ను ఎంచుకోండి.' });
       }
-      return res.status(400).json({ error: `అప్‌లోడ్ లోపం: ${err.message}` });
+      if (err.message === 'INVALID_FILE_TYPE') {
+        return res.status(400).json({ error: 'దయచేసి సరైన PDF లేదా ఇమేజ్ ఫైల్ (PDF, JPG, PNG, WebP) ను ఎంచుకోండి.' });
+      }
+      return res.status(400).json({ error: 'Invalid upload request.' });
     }
     next();
   });
 }, async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: 'No document file provided.' });
+  }
+  const consent = req.body?.consent;
+  if (!consent || consent !== 'true') {
+    return res.status(400).json({ error: 'Consent is required before uploading documents.' });
+  }
+  if (!validateUploadMagicBytes(req.file.buffer, req.file.mimetype)) {
+    return res.status(400).json({ error: 'Invalid or corrupted file signature.' });
+  }
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
@@ -2150,17 +2133,6 @@ app.post('/simplify-stream', (req, res, next) => {
   };
 
   try {
-    if (!req.file) {
-      sendEvent('error', { error: 'No document file provided.' });
-      return res.end();
-    }
-
-    const consent = req.body.consent;
-    if (!consent || consent !== 'true') {
-      sendEvent('error', { error: 'Consent is required before uploading documents.' });
-      return res.end();
-    }
-
     sendEvent('progress', {
       stage: 'extracting',
       pct: 20,
@@ -2179,6 +2151,10 @@ app.post('/simplify-stream', (req, res, next) => {
         const pdfRes = await extractTextFromPdf(req.file.buffer);
         extractedText = pdfRes.text || '';
       } catch (pdfErr) {
+        if (pdfErr.code === 'MAX_PDF_PAGES_EXCEEDED') {
+          sendEvent('error', { error: pdfErr.message, error_code: pdfErr.code });
+          return res.end();
+        }
         console.warn('[server] pdf-parse extraction warning in stream:', pdfErr.message);
       }
       if (extractedText && extractedText.length >= 20) {
@@ -2389,10 +2365,13 @@ If it IS a valid healthcare/welfare scheme or medical document, extract key deta
 });
 
 // Dedicated Health Scheme Document PDF Processing and Extraction API
-app.post('/api/process-scheme-pdf', (req, res, next) => {
+app.post('/api/process-scheme-pdf', simplifyLimiter, (req, res, next) => {
   upload.single('document')(req, res, (err) => {
     if (err) {
-      return res.status(400).json({ error: `File upload error: ${err.message}` });
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(400).json({ error: 'File size exceeds 20MB limit.' });
+      }
+      return res.status(400).json({ error: 'Invalid file upload request.' });
     }
     next();
   });
@@ -2401,44 +2380,61 @@ app.post('/api/process-scheme-pdf', (req, res, next) => {
     if (!req.file || !req.file.buffer) {
       return res.status(400).json({ error: 'Please upload a valid PDF document.' });
     }
+    if (req.file.mimetype !== 'application/pdf' || !validateUploadMagicBytes(req.file.buffer, 'application/pdf')) {
+      return res.status(400).json({ error: 'Invalid or corrupted PDF file signature.' });
+    }
 
     const ai = getGeminiClient();
     const result = await processSchemeDocumentPdf(req.file.buffer, {
       filename: req.file.originalname,
-      aiClient: ai
+      aiClient: ai,
     });
 
-    res.json({
+    return res.json({
       success: true,
-      data: result
+      data: result,
     });
   } catch (err) {
-    console.error('Error in /api/process-scheme-pdf:', err);
-    res.status(500).json({
+    if (err?.code === 'MAX_PDF_PAGES_EXCEEDED') {
+      return res.status(400).json({ success: false, error: err.message, error_code: err.code });
+    }
+    console.error('Error in /api/process-scheme-pdf:', err.message);
+    return res.status(500).json({
       success: false,
       error: 'Failed to process scheme document PDF.',
-      details: err.message
     });
   }
 });
 
 // Microsoft Edge Neural Text-to-Speech API Endpoint with natural pace & clear voice
 // Telugu: te-IN-ShrutiNeural | English: en-IN-NeerjaNeural
-app.all(['/api/tts', '/tts'], async (req, res) => {
+app.all(['/api/tts', '/tts'], defaultApiLimiter, async (req, res) => {
   try {
-    const rawText = ((req.method === 'POST' ? req.body.text : req.query.text) || '').trim();
-    const lang = (req.method === 'POST' ? req.body.lang : req.query.lang) || 'te';
-    const isSlow = ((req.method === 'POST' ? req.body.slow : req.query.slow) === 'true') || false;
-    const requestedVoice = (req.method === 'POST' ? req.body.voice : req.query.voice) || '';
+    const rawInput = req.method === 'POST' ? req.body?.text : req.query.text;
+    const rawText = typeof rawInput === 'string' ? rawInput.trim() : '';
+    const lang = String((req.method === 'POST' ? req.body?.lang : req.query.lang) || 'te').slice(0, 10);
+    const slowVal = req.method === 'POST' ? req.body?.slow : req.query.slow;
+    const isSlow = slowVal === true || slowVal === 'true';
+    const requestedVoiceRaw = (req.method === 'POST' ? req.body?.voice : req.query.voice) || '';
 
     if (!rawText) {
       return res.status(400).json({ error: 'Text parameter is required for TTS synthesis.' });
     }
+    if (rawText.length > 2000) {
+      return res.status(400).json({ error: 'Text parameter exceeds 2000 character limit.' });
+    }
 
-    // Route language to server-side Edge-TTS audio generator
+    let customVoice;
+    if (typeof requestedVoiceRaw === 'string' && requestedVoiceRaw.trim()) {
+      customVoice = sanitizeTtsVoice(requestedVoiceRaw);
+      if (!customVoice) {
+        return res.status(400).json({ error: 'Unsupported TTS voice requested.' });
+      }
+    }
+
     const { buffer, voice, lang: resolvedLang } = await generate_text_audio(rawText, lang, {
       slow: isSlow,
-      customVoice: requestedVoice || undefined
+      customVoice,
     });
 
     res.setHeader('Content-Type', 'audio/mpeg');
@@ -2447,10 +2443,10 @@ app.all(['/api/tts', '/tts'], async (req, res) => {
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.setHeader('X-TTS-Voice', voice);
     res.setHeader('X-TTS-Lang', resolvedLang);
-    res.send(buffer);
+    return res.send(buffer);
   } catch (err) {
     console.error('Edge TTS synthesis failed:', err.message);
-    res.status(500).json({ error: 'TTS audio synthesis failed', details: err.message });
+    return res.status(500).json({ error: 'TTS audio synthesis failed.' });
   }
 });
 
@@ -2574,20 +2570,25 @@ RELEVANT SCHEMES DATA: ${schemeJson}`;
 }
 
 // Multi-Turn Chat Endpoint with Gemini + Fast Grounded Fallback
-app.post(['/chat', '/api/chat'], async (req, res) => {
-  const { question, query, message, history = [], lang = 'en', mode = 'general' } = req.body;
-  const userText = (question || query || message || '').trim();
+app.post(['/chat', '/api/chat'], chatLimiter, async (req, res) => {
+  const { question, query, message, history = [], lang = 'en', mode = 'general' } = req.body || {};
+  const rawPrompt = question || query || message || '';
+  const userText = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
 
   if (!userText) {
     return res.status(400).json({ error: 'Question or message is required' });
   }
+  if (userText.length > 2000) {
+    return res.status(400).json({ error: 'Question exceeds maximum length (2000 chars).' });
+  }
+  const safeHistory = Array.isArray(history) ? history.slice(-10) : [];
 
   // Language Detection: Detect query language, strictly enforcing English unless another language is requested
   const effectiveLang = detectQueryLanguage(userText, lang);
   const isEn = effectiveLang === 'en';
 
   // Context-aware scheme retrieval utilizing both current prompt and recent history
-  const matchedSchemes = retrieveRelevantSchemes(userText, effectiveLang, 4, history);
+  const matchedSchemes = retrieveRelevantSchemes(userText, effectiveLang, 4, safeHistory);
 
   // Model Selection based on task complexity:
   // - 'fast': gemini-3.1-flash-lite
@@ -2610,14 +2611,15 @@ app.post(['/chat', '/api/chat'], async (req, res) => {
     try {
       // Build structured multi-turn conversation history for Gemini API
       const contents = [];
-      if (Array.isArray(history) && history.length > 0) {
-        history.slice(-8).forEach(turn => {
+      if (safeHistory.length > 0) {
+        safeHistory.slice(-8).forEach((turn) => {
+          if (!turn || typeof turn !== 'object') return;
           const role = (turn.role === 'model' || turn.role === 'assistant') ? 'model' : 'user';
-          const t = (turn.text || turn.content || '').trim();
+          const t = String(turn.text || turn.content || '').trim().slice(0, 1500);
           if (t) {
             contents.push({
-              role: role,
-              parts: [{ text: t }]
+              role,
+              parts: [{ text: t }],
             });
           }
         });
@@ -2799,179 +2801,122 @@ app.post(['/chat', '/api/chat'], async (req, res) => {
 });
 
 // Feedback Endpoint
-app.post('/feedback', async (req, res) => {
-  const { request_id, rating, comment = '' } = req.body;
-  if (!rating) {
-    return res.status(400).json({ error: 'Rating is required' });
+app.post('/feedback', feedbackLimiter, async (req, res) => {
+  const { request_id, rating, comment = '' } = req.body || {};
+  const numericRating = Number(rating);
+  if (!Number.isFinite(numericRating) || numericRating < 1 || numericRating > 5) {
+    return res.status(400).json({ error: 'Rating between 1 and 5 is required.' });
   }
-
-  const id = await saveFeedback(request_id, rating, comment);
-  res.json({ status: 'success', feedback_id: id });
+  const safeComment = typeof comment === 'string' ? comment.trim().slice(0, 2000) : '';
+  const id = await saveFeedback(request_id, numericRating, safeComment);
+  return res.json({ status: 'success', feedback_id: id });
 });
 
 // Enhanced Community Feedback
-app.post('/enhanced-feedback', async (req, res) => {
-  const { scheme_name, rating, feedback_text = '', village = '', issue_type = 'general' } = req.body;
+app.post('/enhanced-feedback', feedbackLimiter, async (req, res) => {
+  const { scheme_name = '', rating, feedback_text = '', village = '', issue_type = 'general' } = req.body || {};
+  const numericRating = rating === undefined ? 5 : Number(rating);
+  if (!Number.isFinite(numericRating) || numericRating < 1 || numericRating > 5) {
+    return res.status(400).json({ error: 'Rating must be between 1 and 5.' });
+  }
   const id = crypto.randomUUID();
   const docData = {
     id,
-    scheme_name: scheme_name || '',
-    village,
-    feedback_text,
-    issue_type,
-    rating: Number(rating) || 5,
+    scheme_name: String(scheme_name || '').trim().slice(0, 200),
+    village: String(village || '').trim().slice(0, 120),
+    feedback_text: String(feedback_text || '').trim().slice(0, 2000),
+    issue_type: String(issue_type || 'general').trim().slice(0, 60),
+    rating: numericRating,
     timestamp: new Date().toISOString(),
   };
   db.staffFeedback.push(docData);
-  if (dbAdmin) {
-    await setDoc(doc(dbAdmin, 'staffFeedback', id), docData).catch(()=> {});
+  if (isFirestoreAvailable()) {
+    await setDocById('staffFeedback', id, docData, true).catch(() => {});
   }
-  res.json({ status: 'success', id });
+  return res.json({ status: 'success', id });
 });
 
 // Staff Issue Report
-app.post('/staff-report', async (req, res) => {
-  const { scheme_name, village = '', feedback_text = '', issue_type = 'grievance' } = req.body;
+app.post('/staff-report', reportLimiter, async (req, res) => {
+  const { scheme_name = '', village = '', feedback_text = '', issue_type = 'grievance' } = req.body || {};
+  const cleanText = String(feedback_text || '').trim().slice(0, 2000);
+  if (!cleanText) {
+    return res.status(400).json({ error: 'Feedback text is required.' });
+  }
   const id = crypto.randomUUID();
   const docData = {
     id,
-    scheme_name: scheme_name || '',
-    village,
-    feedback_text,
-    issue_type,
+    scheme_name: String(scheme_name || '').trim().slice(0, 200),
+    village: String(village || '').trim().slice(0, 120),
+    feedback_text: cleanText,
+    issue_type: String(issue_type || 'grievance').trim().slice(0, 60),
     timestamp: new Date().toISOString(),
   };
   db.staffFeedback.push(docData);
-  if (dbAdmin) {
-    await setDoc(doc(dbAdmin, 'staffFeedback', id), docData).catch(()=> {});
+  if (isFirestoreAvailable()) {
+    await setDocById('staffFeedback', id, docData, true).catch(() => {});
   }
-  res.json({ status: 'success', id });
+  return res.json({ status: 'success', id });
 });
 
 // WhatsApp Share Logging
-app.post('/whatsapp-share', async (req, res) => {
-  const { scheme_name } = req.body;
-  if (scheme_name) {
+app.post('/whatsapp-share', feedbackLimiter, async (req, res) => {
+  const rawName = req.body?.scheme_name;
+  const schemeName = typeof rawName === 'string' ? rawName.trim().slice(0, 200) : '';
+  if (schemeName) {
     const docData = {
-      scheme_name,
+      scheme_name: schemeName,
       timestamp: new Date().toISOString(),
     };
     db.whatsappShares.push(docData);
-    if (dbAdmin) {
-      await addDoc(collection(dbAdmin, 'whatsappShares'), docData).catch(()=> {});
+    if (isFirestoreAvailable()) {
+      await addDocToCollection('whatsappShares', docData).catch(() => {});
     }
   }
-  res.json({ status: 'success' });
+  return res.json({ status: 'success' });
 });
 
-// AP Health Facilities API
-app.get('/api/facilities', async (req, res) => {
-  const { lat, lng, type, district, limit = 2000, locale = 'en' } = req.query;
-  
-  const cacheKey = `facilities:${lat || ''}:${lng || ''}:${type || ''}:${district || ''}:${limit}:${locale}`;
-  const cached = await getCache(cacheKey);
-  if (cached) {
-    return res.json(cached);
-  }
-
-  let results = [...facilitiesData];
-
-  if (type && type !== 'all' && type !== 'none') {
-    results = results.filter((f) => {
-      const fType = (f.type || f.facility_type || '').toUpperCase();
-      return fType === type.toUpperCase() || fType.includes(type.toUpperCase());
-    });
-  }
-
-  if (district) {
-    results = results.filter((f) => (f.district || '').toLowerCase().includes(district.toLowerCase()));
-  }
-
-  if (lat && lng) {
-    const userLat = parseFloat(lat);
-    const userLng = parseFloat(lng);
-    if (!isNaN(userLat) && !isNaN(userLng)) {
-      results = results.map((f) => {
-        const fLat = Number(f.lat !== undefined ? f.lat : f.latitude);
-        const fLng = Number(f.lng !== undefined ? f.lng : f.longitude);
-        if (!isNaN(fLat) && !isNaN(fLng)) {
-          const d = calculateDistance(userLat, userLng, fLat, fLng);
-          return { ...f, distance_km: Number(d.toFixed(2)) };
-        }
-        return f;
-      });
-      results.sort((a, b) => (a.distance_km || 9999) - (b.distance_km || 9999));
-    }
-  }
-
-  const localizedResults = results.slice(0, parseInt(limit, 10)).map((f) => {
-    let cleanType = f.type || f.facility_type || 'Hospital';
-    if (cleanType.toLowerCase().includes('hospital') || cleanType === 'ఆసుపత్రి') {
-      cleanType = 'Hospital';
-    } else if (cleanType === 'PHC') {
-      cleanType = 'Primary Health Centre (PHC)';
-    } else if (cleanType === 'CHC') {
-      cleanType = 'Community Health Centre (CHC)';
-    }
-    return {
-      ...f,
-      locale: locale || 'en',
-      type: cleanType,
-      facility_type: cleanType,
-    };
-  });
-
-  await setCache(cacheKey, localizedResults, 3600);
-  res.json(localizedResults);
-});
-
-// Local Help Locations
-app.get('/local-locations', (req, res) => {
-  res.json({
-    status: 'success',
-    locations: [
-      { name: 'Dr. NTR University of Health Sciences Hospital', type: 'Teaching Hospital', district: 'Vijayawada' },
-      { name: 'King George Hospital (KGH)', type: 'Government General Hospital', district: 'Visakhapatnam' },
-      { name: 'Guntur Medical College & Hospital', type: 'Government General Hospital', district: 'Guntur' },
-      { name: 'Sri Venkateswara Institute of Medical Sciences (SVIMS)', type: 'Super Specialty Hospital', district: 'Tirupati' },
-    ],
-  });
-});
+// Mount Health Facilities Router (/api/facilities, /api/facilities/nearby, /local-locations)
+app.use(
+  createFacilityRouter({
+    getFacilities: () => facilitiesData,
+    getCache,
+    setCache,
+  })
+);
 
 // Document Checklist
 app.get('/document-checklist', (req, res) => {
-  const { scheme_name } = req.query;
-  const scheme = schemes[scheme_name];
-  if (!scheme) {
+  const scheme_name = typeof req.query.scheme_name === 'string' ? req.query.scheme_name.trim() : '';
+  const match = scheme_name ? findScheme(scheme_name) : null;
+  if (!match) {
     return res.status(404).json({ error: 'Scheme not found' });
   }
-  res.json({
-    scheme_name,
-    required_documents: scheme.required_documents || [],
+  return res.json({
+    scheme_name: match.name,
+    required_documents: match.data.required_documents || [],
   });
 });
 
 // Eligibility Check API
 app.post('/eligibility-check', (req, res) => {
-  const { scheme_name, answers } = req.body;
+  const { scheme_name, answers } = req.body || {};
   const match = findScheme(scheme_name);
   if (!match) {
     return res.status(404).json({ error: 'Scheme not found' });
   }
 
-  const scheme = match.data;
-  const questions = scheme.eligibility_questions || [];
   let isEligible = true;
   if (answers && typeof answers === 'object') {
-    for (const [idx, ans] of Object.entries(answers)) {
+    for (const ans of Object.values(answers)) {
       if (ans === 'no') {
         isEligible = false;
       }
     }
   }
 
-  res.json({
-    scheme_name,
+  return res.json({
+    scheme_name: match.name,
     is_eligible: isEligible,
     guidance: isEligible
       ? 'మీరు ప్రాథమిక అర్హతలను కలిగి ఉన్నట్లు కనిపిస్తోంది. తుది నిర్ధారణ కోసం గ్రామ సచివాలయంలో సంప్రదించండి.'
@@ -2981,7 +2926,7 @@ app.post('/eligibility-check', (req, res) => {
 
 // Offline Cache Metadata
 app.get('/offline-cache', (req, res) => {
-  res.json({
+  return res.json({
     cached_at: new Date().toISOString(),
     schemes_count: schemeNames.length,
     schemes_list: schemes,
@@ -2993,540 +2938,130 @@ app.get('/offline.html', (req, res) => {
   res.render('offline');
 });
 
-// Admin Token Validator
-function isValidAdminToken(inputToken) {
-  if (!inputToken || typeof inputToken !== 'string') return false;
-  const token = inputToken.trim();
-  const envToken = process.env.ADMIN_TOKEN ? process.env.ADMIN_TOKEN.trim() : '';
-
-  // 1. Check against ADMIN_TOKEN environment variable if configured
-  if (envToken && !envToken.startsWith('#') && token === envToken) {
-    return true;
-  }
-
-  // 2. Accept developer / deployment defaults: admin123, 12345678, admin
-  if (token === 'admin123' || token === '12345678' || token === 'admin') {
-    return true;
-  }
-
-  return false;
-}
-
-// Admin Auth Middleware
-function requireAdmin(req, res, next) {
-  // 1. Session check
-  if (req.session && req.session.admin_authenticated) {
-    return next();
-  }
-
-  // 2. Cookie check (admin_token)
-  const cookieToken = req.cookies && (req.cookies.admin_token || req.cookies['admin_token']);
-  if (cookieToken && isValidAdminToken(cookieToken)) {
-    if (req.session) req.session.admin_authenticated = true;
-    return next();
-  }
-
-  // 3. Authorization Bearer header
-  const authHeader = req.headers.authorization || '';
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (isValidAdminToken(token)) {
-      if (req.session) req.session.admin_authenticated = true;
-      return next();
-    }
-  }
-
-  // 4. Custom header: x-admin-token
-  const headerToken = req.headers['x-admin-token'];
-  if (headerToken && isValidAdminToken(headerToken)) {
-    if (req.session) req.session.admin_authenticated = true;
-    return next();
-  }
-
-  // 5. Query parameter token / admin_token (essential for iframes where 3rd-party cookies may be blocked)
-  const queryToken = req.query.admin_token || req.query.token;
-  if (queryToken && isValidAdminToken(queryToken)) {
-    const clean = queryToken.trim();
-    if (req.session) {
-      req.session.admin_authenticated = true;
-      req.session.admin_token = clean;
-    }
-    try {
-      res.cookie('admin_token', clean, {
-        maxAge: 24 * 60 * 60 * 1000,
-        sameSite: 'none',
-        secure: true,
-      });
-    } catch (e) {}
-    return next();
-  }
-
-  if (req.accepts(['html', 'json']) === 'html') {
-    return res.redirect(`/admin/login?next=${encodeURIComponent(req.originalUrl)}`);
-  }
-
-  return res.status(401).json({ error: 'Admin authentication required.' });
-}
-
-// Admin Login
-app.get('/admin/login', (req, res) => {
-  const csrfToken = req.session.csrf_token || crypto.randomBytes(16).toString('hex');
-  req.session.csrf_token = csrfToken;
-  res.render('admin_login', {
-    csrf_token: csrfToken,
-    messages: req.session.messages || [],
-    nextUrl: req.query.next || '/admin',
-  });
-  req.session.messages = [];
-});
-
-app.post('/admin/login', (req, res) => {
-  const { token } = req.body;
-
-  if (isValidAdminToken(token)) {
-    const cleanToken = (token || '').trim();
-    if (req.session) {
-      req.session.admin_authenticated = true;
-      req.session.admin_token = cleanToken;
-    }
-
-    try {
-      res.cookie('admin_token', cleanToken, {
-        maxAge: 24 * 60 * 60 * 1000,
-        sameSite: 'none',
-        secure: true,
-      });
-    } catch (e) {}
-
-    let nextUrl = req.query.next || '/admin';
-    if (!nextUrl.startsWith('/')) {
-      nextUrl = '/admin';
-    }
-    // Append token query param so cross-origin iframe cookie blocking never blocks admin access
-    const sep = nextUrl.includes('?') ? '&' : '?';
-    return res.redirect(`${nextUrl}${sep}token=${encodeURIComponent(cleanToken)}`);
-  }
-
-  req.session.messages = [{ category: 'error', text: 'చెల్లని అడ్మిన్ టోకెన్ (Invalid admin token. Default: admin123 or 12345678).' }];
-  res.redirect('/admin/login' + (req.query.next ? `?next=${encodeURIComponent(req.query.next)}` : ''));
-});
-
-app.get('/admin/logout', (req, res) => {
-  if (req.session) {
-    req.session.admin_authenticated = false;
-    delete req.session.admin_token;
-  }
-  try {
-    res.clearCookie('admin_token');
-  } catch (e) {}
-  res.redirect('/');
-});
-
-// Admin Dashboard handler (serves analytics & scheme management)
-async function renderAdminDashboard(req, res) {
-  const metrics = await getDashboardMetrics();
-  const stats = await getSchemeStats();
-  
-  let recentFeedback = (db.feedback || []).slice(-30).reverse();
-  let grievances = (db.staffFeedback || []).slice(-30).reverse();
-
-  if (dbAdmin) {
-    try {
-      const fbSnap = await getDocs(query(collection(dbAdmin, 'feedback'), orderBy('timestamp', 'desc'), fsLimit(30)));
-      if (!fbSnap.empty) {
-        const fsFeedback = [];
-        fbSnap.forEach(d => fsFeedback.push(d.data()));
-        recentFeedback = fsFeedback;
-      }
-
-      const staffSnap = await getDocs(query(collection(dbAdmin, 'staffFeedback'), orderBy('timestamp', 'desc'), fsLimit(30)));
-      if (!staffSnap.empty) {
-        const fsStaff = [];
-        staffSnap.forEach(d => fsStaff.push(d.data()));
-        grievances = fsStaff;
-      }
-    } catch (e) { console.error('Firebase analytics fetch error:', e); }
-  }
-
-  // Filter out any leftover test / junk entries to ensure 100% clean Telugu feedback reports
-  grievances = grievances.filter(g => {
-    const text = (g.feedback_text || '').toLowerCase();
-    return !text.includes('qwerty') && !text.includes('ai simplification') && !text.includes('in correct') && !text.includes('[tags:');
-  });
-
-  // Ensure there are at least 28 reviews displayed
-  if (recentFeedback.length < 28 && initialFeedbackList.length > 0) {
-    const existingComments = new Set(recentFeedback.map(f => f.comment));
-    for (const item of initialFeedbackList) {
-      if (!existingComments.has(item.comment)) {
-        recentFeedback.push(item);
-        if (recentFeedback.length >= 28) break;
-      }
-    }
-  }
-
-  // Ensure all new Telugu feedback reports are present (minimum 20 reports)
-  if (initialStaffFeedbackList.length > 0) {
-    const existingTexts = new Set(grievances.map(g => g.feedback_text));
-    for (const item of initialStaffFeedbackList) {
-      if (!existingTexts.has(item.feedback_text)) {
-        grievances.push(item);
-        if (grievances.length >= 22) break;
-      }
-    }
-  }
-
-  const csrfToken = req.session.csrf_token || crypto.randomBytes(16).toString('hex');
-  req.session.csrf_token = csrfToken;
-  res.render('analytics', { metrics, stats, recentFeedback, grievances, csrf_token: csrfToken });
-}
-
-// Admin Dashboard Routes: /admin, /admin/dashboard, and legacy /analytics
-app.get('/admin', requireAdmin, renderAdminDashboard);
-app.get('/admin/dashboard', requireAdmin, renderAdminDashboard);
-app.get('/analytics', requireAdmin, renderAdminDashboard);
-
-// ==================== Firestore Direct Scheme CRUD API ====================
-
-// GET all schemes from Firestore
-app.get('/api/admin/firestore/schemes', requireAdmin, async (req, res) => {
-  try {
-    const list = [];
-    if (dbAdmin) {
-      const snap = await getDocs(collection(dbAdmin, 'schemes'));
-      snap.forEach((d) => {
-        const data = d.data();
-        data._firestore_id = d.id;
-        list.push(data);
-      });
-    }
-
-    // Fallback/Merge with in-memory catalog if Firestore list is empty or partial
-    if (list.length === 0) {
-      Object.keys(schemes).forEach((sName) => {
-        const item = schemes[sName];
-        const id = item.id || item.slug || generateSlug(sName);
-        list.push({
-          _firestore_id: id,
-          id: id,
-          scheme_name: sName,
-          telugu_name: item.telugu_name || (typeof item.telugu === 'object' ? item.telugu.scheme_name : sName) || sName,
-          category: item.category || 'General Healthcare',
-          level: item.level || 'State Government',
-          benefit_amount: item.benefit_amount || '',
-          benefit_amount_te: item.benefit_amount_te || '',
-          source_name: item.source_name || 'Official Portal',
-          source_url: item.source_url || item.official_website || '',
-          official_website: item.official_website || item.source_url || '',
-          simplified: typeof item.simplified === 'string' ? item.simplified : JSON.stringify(item.simplified || ''),
-          telugu: typeof item.telugu === 'string' ? item.telugu : (item.telugu?.details || item.telugu?.simplified || JSON.stringify(item.telugu || '')),
-          eligibility_confirmation: item.eligibility_confirmation || 'Government Office / Empanelled Hospital',
-          updated_at: item.updated_at || new Date().toISOString()
-        });
-      });
-    }
-
-    res.json({ success: true, count: list.length, schemes: list });
-  } catch (err) {
-    console.error('Error fetching schemes from Firestore:', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// POST Save / Update Scheme in Firestore
-app.post('/api/admin/firestore/schemes', requireAdmin, express.json(), express.urlencoded({ extended: true }), async (req, res) => {
-  try {
-    const body = req.body || {};
-    const scheme_name = (body.scheme_name || '').trim();
-    if (!scheme_name) {
-      return res.status(400).json({ success: false, error: 'Scheme name is required.' });
-    }
-
-    const docId = (body.id || body._firestore_id || generateSlug(scheme_name)).trim();
-    const docData = {
-      id: docId,
-      scheme_name: scheme_name,
-      telugu_name: (body.telugu_name || '').trim() || scheme_name,
-      category: (body.category || 'General Healthcare').trim(),
-      level: (body.level || 'State Government').trim(),
-      benefit_amount: (body.benefit_amount || '').trim(),
-      benefit_amount_te: (body.benefit_amount_te || '').trim(),
-      source_name: (body.source_name || 'Official Govt Portal').trim(),
-      source_url: (body.source_url || body.official_website || '').trim(),
-      official_website: (body.official_website || body.source_url || '').trim(),
-      simplified: (body.simplified || '').trim(),
-      telugu: (body.telugu || '').trim(),
-      eligibility_confirmation: (body.eligibility_confirmation || 'Government Office / Empanelled Hospital').trim(),
-      updated_at: new Date().toISOString()
-    };
-
-    if (dbAdmin) {
-      await setDoc(doc(dbAdmin, 'schemes', docId), docData, { merge: true });
-    }
-
-    // Sync in-memory catalog
-    schemes[scheme_name] = {
-      ...docData,
-      slug: docId,
-      voice_url: '/public/audio/' + docId + '.mp3'
-    };
-    slugToScheme[docId] = scheme_name;
-    if (!schemeNames.includes(scheme_name)) {
-      schemeNames.push(scheme_name);
-      schemeNames.sort();
-    }
-    invalidateSchemesCache();
-
-    // Persist custom copy to file system
-    const customFilePath = path.join(DATA_DIR, 'custom_schemes.json');
-    let customSchemes = {};
-    if (fs.existsSync(customFilePath)) {
-      try { customSchemes = JSON.parse(fs.readFileSync(customFilePath, 'utf8')); } catch(e) {}
-    }
-    customSchemes[scheme_name] = schemes[scheme_name];
-    fs.writeFileSync(customFilePath, JSON.stringify(customSchemes, null, 2), 'utf8');
-
-    res.json({
-      success: true,
-      message: `Scheme "${scheme_name}" successfully saved to Firestore collection!`,
-      id: docId,
-      scheme: docData
-    });
-  } catch (err) {
-    console.error('Error saving scheme to Firestore:', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// DELETE Scheme from Firestore
-app.delete('/api/admin/firestore/schemes/:id', requireAdmin, async (req, res) => {
-  try {
-    const docId = req.params.id;
-    if (!docId) {
-      return res.status(400).json({ success: false, error: 'Document ID is required.' });
-    }
-
-    if (dbAdmin) {
-      await deleteDoc(doc(dbAdmin, 'schemes', docId));
-    }
-
-    // Remove from in-memory catalog
-    let foundSchemeName = slugToScheme[docId];
-    if (!foundSchemeName) {
-      Object.keys(schemes).forEach((sName) => {
-        if (schemes[sName].id === docId || schemes[sName].slug === docId || generateSlug(sName) === docId) {
-          foundSchemeName = sName;
-        }
-      });
-    }
-
-    if (foundSchemeName) {
-      delete schemes[foundSchemeName];
-      delete slugToScheme[docId];
-      schemeNames = schemeNames.filter((n) => n !== foundSchemeName);
-      invalidateSchemesCache();
-    }
-
-    res.json({
-      success: true,
-      message: `Scheme "${docId}" deleted successfully from Firestore collection.`,
-      id: docId
-    });
-  } catch (err) {
-    console.error('Error deleting scheme from Firestore:', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// SEED/Batch upload local catalog to Firestore collection
-app.post('/api/admin/firestore/schemes/seed', requireAdmin, async (req, res) => {
-  try {
-    if (!dbAdmin) {
-      return res.status(500).json({ success: false, error: 'Firestore database is not connected.' });
-    }
-
-    let batchCount = 0;
-    const allNames = Object.keys(schemes);
-    for (const sName of allNames) {
-      const item = schemes[sName];
-      const docId = item.id || item.slug || generateSlug(sName);
-      const docData = {
-        id: docId,
-        scheme_name: sName,
-        telugu_name: item.telugu_name || (typeof item.telugu === 'object' ? item.telugu.scheme_name : sName) || sName,
-        category: item.category || 'General Healthcare',
-        level: item.level || 'State Government',
-        benefit_amount: item.benefit_amount || '',
-        benefit_amount_te: item.benefit_amount_te || '',
-        source_name: item.source_name || 'Official Govt Portal',
-        source_url: item.source_url || item.official_website || '',
-        official_website: item.official_website || item.source_url || '',
-        simplified: typeof item.simplified === 'string' ? item.simplified : JSON.stringify(item.simplified || ''),
-        telugu: typeof item.telugu === 'string' ? item.telugu : (item.telugu?.details || item.telugu?.simplified || JSON.stringify(item.telugu || '')),
-        eligibility_confirmation: item.eligibility_confirmation || 'Government Office / Empanelled Hospital',
-        updated_at: new Date().toISOString()
-      };
-
-      await setDoc(doc(dbAdmin, 'schemes', docId), docData, { merge: true });
-      batchCount++;
-    }
-
-    res.json({
-      success: true,
-      message: `Successfully batch-seeded ${batchCount} schemes to Firestore collection!`,
-      count: batchCount
-    });
-  } catch (err) {
-    console.error('Error seeding schemes to Firestore:', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// GET records from any Firestore collection for dataset management & inspection
-app.get('/api/admin/firestore/collection/:name', requireAdmin, async (req, res) => {
-  const collectionName = req.params.name;
-  const allowed = ['schemes', 'feedback', 'requests', 'whatsappShares', 'staffFeedback'];
-  if (!allowed.includes(collectionName)) {
-    return res.status(400).json({ success: false, error: 'Invalid collection name. Allowed: ' + allowed.join(', ') });
-  }
-
-  try {
-    const documents = [];
-    if (dbAdmin) {
-      const snap = await getDocs(query(collection(dbAdmin, collectionName), fsLimit(100)));
-      snap.forEach((d) => {
-        documents.push({
-          _firestore_id: d.id,
-          ...d.data()
-        });
-      });
-    }
-
-    // Supplementary fallback if Firestore returns empty
-    if (documents.length === 0) {
-      if (collectionName === 'schemes') {
-        Object.keys(schemes).forEach((sName) => {
-          documents.push({ _firestore_id: generateSlug(sName), scheme_name: sName, ...schemes[sName] });
-        });
-      } else if (collectionName === 'feedback') {
-        db.feedback.forEach((f) => documents.push({ _firestore_id: f.id, ...f }));
-      } else if (collectionName === 'staffFeedback') {
-        db.staffFeedback.forEach((s) => documents.push({ _firestore_id: s.id, ...s }));
-      } else if (collectionName === 'requests') {
-        db.requests.slice(0, 100).forEach((r) => documents.push({ _firestore_id: r.id, ...r }));
-      } else if (collectionName === 'whatsappShares') {
-        db.whatsappShares.forEach((w) => documents.push({ _firestore_id: w.id, ...w }));
-      }
-    }
-
-    res.json({
-      success: true,
-      collection: collectionName,
-      count: documents.length,
-      databaseId: firebaseConfig.firestoreDatabaseId || 'ai-studio-smartgovai2026-93b64a46-63b2-47d3-9650-466398838a09',
-      projectId: firebaseConfig.projectId || 'concise-archway-txhgq',
-      documents
-    });
-  } catch (err) {
-    console.error(`Error reading collection ${collectionName}:`, err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post('/admin/schemes', requireAdmin, express.urlencoded({ extended: true }), (req, res) => {
-  if (req.body.csrf_token !== req.session.csrf_token) {
-    return res.status(403).send('CSRF Validation Failed');
-  }
-  const { scheme_name, category, simplified, telugu } = req.body;
-  if (!scheme_name || !category || !simplified || !telugu) {
-    return res.status(400).send('All fields are required.');
-  }
-
-  // Add/Update scheme in memory
-  schemes[scheme_name] = {
-    category,
-    simplified,
-    telugu,
-    slug: generateSlug(scheme_name),
-  };
-  slugToScheme[schemes[scheme_name].slug] = scheme_name;
-
-  // Persist to custom JSON
-  const customFilePath = path.join(DATA_DIR, 'custom_schemes.json');
-  let customSchemes = {};
-  if (fs.existsSync(customFilePath)) {
-    try {
-      customSchemes = JSON.parse(fs.readFileSync(customFilePath, 'utf8'));
-    } catch(e) {}
-  }
-  customSchemes[scheme_name] = schemes[scheme_name];
-  fs.writeFileSync(customFilePath, JSON.stringify(customSchemes, null, 2), 'utf8');
-
-  res.redirect('/analytics?msg=Scheme+Saved');
-});
-
 // ==================== 15-Day Automated Scraper Scheduler ====================
 const FIFTEEN_DAYS_MS = 15 * 24 * 60 * 60 * 1000;
+let scraperIntervalHandle = null;
 
 async function runScraperSyncSafely() {
   try {
     console.log('🔄 Executing scheduled India.gov.in scheme scraper & Firestore sync...');
     const result = await scrapeAndSyncIndiaGovSchemes();
     loadSchemesData();
+    invalidateSchemesCache();
+    await flushSchemeCache();
     console.log(`✅ Automated scraper completed successfully! Total loaded schemes: ${schemeNames.length}`);
     return result;
   } catch (err) {
     console.error('⚠️ Background scraper sync warning:', err.message);
+    throw err;
   }
 }
 
 function setupAutomatedScraperInterval() {
+  if (scraperIntervalHandle) return scraperIntervalHandle;
   console.log('⏰ Scheduled 15-day automated scheme scraper job (Interval: 15 days).');
-  
-  // Recurring 15-day interval
-  setInterval(() => {
-    runScraperSyncSafely();
+  scraperIntervalHandle = setInterval(() => {
+    runScraperSyncSafely().catch(() => {});
   }, FIFTEEN_DAYS_MS);
+  if (typeof scraperIntervalHandle.unref === 'function') {
+    scraperIntervalHandle.unref();
+  }
+  return scraperIntervalHandle;
 }
 
-// Endpoint to trigger India.gov.in / MyScheme.gov.in scheme scraper and sync catalog
-app.post('/api/admin/sync-india-gov-schemes', async (req, res) => {
-  try {
-    console.log('🔄 Triggering India.gov.in scheme scraper and synchronization...');
-    const result = await runScraperSyncSafely();
-    res.json({
-      success: true,
-      message: 'National scheme data scraped and synchronized successfully from India.gov.in & MyScheme.gov.in',
-      source: result?.source || 'india.gov.in',
-      total_schemes_loaded: schemeNames.length,
-      scraped_count: result?.count || result?.total_schemes || 0
-    });
-  } catch (err) {
-    console.error('Failed to sync India.gov.in schemes:', err);
-    res.status(500).json({ success: false, error: err.message });
+// Mount Admin Router (/admin*, /analytics, /api/admin/*)
+const adminBundle = createAdminRouter({
+  db,
+  initialFeedbackList,
+  initialStaffFeedbackList,
+  schemes,
+  slugToScheme,
+  schemeNames,
+  generateSlug,
+  invalidateSchemesCache,
+  flushSchemeCache,
+  DATA_DIR,
+  runScraperSyncSafely,
+  getDashboardMetrics,
+  getSchemeStats,
+  loginLimiter: adminLoginLimiter,
+});
+app.use(adminBundle.router);
+
+// Admin-protected catalog cache refresh
+app.post('/api/schemes/refresh', adminBundle.requireAdmin, adminBundle.requireCsrfForSession, async (req, res) => {
+  loadSchemesData();
+  await syncSchemesFromFirestore();
+  invalidateSchemesCache();
+  await flushSchemeCache();
+  await prewarmCache();
+  const summary = computeSchemesSummary();
+  return res.json({ success: true, schemes_count: schemeNames.length, summary });
+});
+
+// 404 Handler
+app.use((req, res) => {
+  if (req.path.startsWith('/api/')) {
+    return res.status(404).json({ error: 'API endpoint not found.' });
   }
+  return res.status(404).json({ error: `Not Found - ${req.originalUrl}` });
 });
 
-// Process safety handlers to prevent server crashes from unhandled async promises or transient socket aborts
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('⚠️ [Server Safety] Unhandled Promise Rejection:', reason);
-});
-
-process.on('uncaughtException', (err) => {
-  console.error('🚨 [Server Safety] Uncaught Exception:', err.message, err.stack);
-});
-
-// Start Server
-app.listen(PORT, HOST, () => {
-  console.log(`SmartGov Health running at http://${HOST}:${PORT}`);
-  setupAutomatedScraperInterval();
-});
-
-// Global JSON Error Handler
+// Centralized Sanitized Error Handler (must be registered before app.listen)
 app.use((err, req, res, next) => {
-  console.error('Unhandled Error:', err.stack);
-  res.status(err.status || 500).json({
-    error: err.message || 'అనుకోని లోపం (Unexpected error)',
-    error_code: err.code || 'UNKNOWN_ERROR'
+  const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+  if (status >= 500) {
+    console.error('Unhandled Server Error:', err?.stack || err?.message || err);
+  }
+  const safeMessage = status >= 500
+    ? 'అనుకోని సర్వర్ లోపం (Internal server error)'
+    : (err?.message || 'Bad Request');
+  return res.status(status).json({
+    error: safeMessage,
+    error_code: err?.code || (status >= 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR'),
   });
 });
+
+let serverInstance = null;
+
+async function startServer() {
+  if (serverInstance) return serverInstance;
+  await initCache();
+  await syncSchemesFromFirestore();
+  serverInstance = app.listen(PORT, HOST, () => {
+    console.log(`SmartGov Health running at http://${HOST}:${PORT}`);
+    setupAutomatedScraperInterval();
+  });
+  setTimeout(() => {
+    prewarmCache();
+  }, 500).unref();
+  return serverInstance;
+}
+
+const isMainEntry = Boolean(process.argv[1] && path.resolve(process.argv[1]) === __filename);
+if (isMainEntry && process.env.NODE_ENV !== 'test') {
+  startServer();
+
+  const gracefulShutdown = async (signal) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    if (scraperIntervalHandle) {
+      clearInterval(scraperIntervalHandle);
+      scraperIntervalHandle = null;
+    }
+    await closeCache();
+    if (serverInstance) {
+      serverInstance.close(() => process.exit(0));
+    } else {
+      process.exit(0);
+    }
+  };
+
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('⚠️ [Server Safety] Unhandled Promise Rejection:', reason);
+  });
+}
+
+export { app, startServer };
+export default app;

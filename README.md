@@ -117,11 +117,20 @@ SmartGovAI-2026/
    ```
 
 3. **Configure Environment Variables**
-   Create a `.env` file in the root directory:
+   Copy `.env.example` to `.env` and set required secrets before starting the server:
+   ```bash
+   cp .env.example .env
+   ```
+   Key variables:
    ```env
-   PORT=3000
-   GEMINI_API_KEY=your_gemini_api_key_here
    NODE_ENV=development
+   PORT=3000
+   HOST=0.0.0.0
+   ADMIN_TOKEN=replace-with-strong-random-admin-token
+   SESSION_SECRET=replace-with-strong-random-session-secret
+   CORS_ORIGIN=http://localhost:3000
+   GEMINI_API_KEY=your_gemini_api_key_here
+   MAX_PDF_PAGES=30
    ```
 
 4. **Build Frontend Bundles**
@@ -136,18 +145,20 @@ SmartGovAI-2026/
    ```
    Open your browser and visit: `http://localhost:3000`
 
-6. **Validate & Lint Codebase**
+6. **Validate, Lint & Test Codebase**
    ```bash
    npm run lint
+   npm test
    ```
 
 ---
 
 ## 🔒 Security, Privacy & Compliance
 
-- **Server-Side API Key Proxy**: All Gemini AI calls are routed through server-side Express proxies (`/api/chat`, `/api/simplify`). No API keys or credentials are exposed in client JavaScript bundles.
+- **Zero-Trust Firestore Rules**: `firestore.rules` denies all direct client SDK reads and writes (`allow read, write: if false;`). Server-side Firestore operations use `firebase-admin` credentials (`GOOGLE_APPLICATION_CREDENTIALS` or `FIREBASE_SERVICE_ACCOUNT_JSON`) via authenticated Express routes and fall back gracefully to local JSON catalogs when unconfigured.
+- **Hardened Express 5 Security**: Configured with `helmet` security headers, `app.disable('x-powered-by')`, explicit `CORS_ORIGIN` allowlisting, `express-rate-limit` per-endpoint throttling, `httpOnly`/`sameSite` session cookies (`smartgov.sid`), timing-safe `ADMIN_TOKEN` verification, CSRF token protection, strict upload MIME + magic-byte validation, and SSRF allowlisting/IP validation on `/api/proxy-portal`.
+- **Server-Side API Key Proxy**: All Gemini AI calls are routed through server-side Express routes (`/api/chat`, `/simplify`, `/simplify-stream`, `/api/process-scheme-pdf`). No API keys or admin credentials are exposed in client JavaScript bundles.
 - **Client-Side Eligibility Isolation**: User inputs, eligibility questionnaires, and local search histories remain strictly inside the browser's `localStorage` and are never logged or sold.
-- **Zero-Trust Firebase Rules**: Firestore database access is governed by strict rules (`firestore.rules`) enforcing authentication check and document-level authorization.
 
 ---
 

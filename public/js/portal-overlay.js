@@ -63,23 +63,26 @@
         const safeTitle = titleStr || (currentScheme || 'Government Portal');
         const proxyUrl = `/api/proxy-portal?url=${encodeURIComponent(url)}&lang=${isEn ? 'en' : 'te'}`;
 
+        const esc = window.escapeHtml || ((s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
+        const safeHostname = esc(hostname);
+
         overlay.innerHTML = `
             <div class="portal-overlay-header">
                 <div style="display:flex; align-items:center; gap:10px; flex-wrap:nowrap; overflow:hidden;">
-                    <button type="button" class="portal-return-btn" id="portalBackBtn" aria-label="${returnText}">
-                        ${returnText}
+                    <button type="button" class="portal-return-btn" id="portalBackBtn" aria-label="${esc(returnText)}">
+                        ${esc(returnText)}
                     </button>
-                    <div class="portal-overlay-title" title="${window.escapeHtml ? window.escapeHtml(safeTitle) : safeTitle}">
-                        🏛️ <span>${window.escapeHtml ? window.escapeHtml(safeTitle) : safeTitle}</span>
-                        <span style="font-size:0.8rem; font-family:monospace; opacity:0.85; margin-left:6px;">🔒 ${hostname}</span>
+                    <div class="portal-overlay-title" title="${esc(safeTitle)}">
+                        🏛️ <span>${esc(safeTitle)}</span>
+                        <span style="font-size:0.8rem; font-family:monospace; opacity:0.85; margin-left:6px;">🔒 ${safeHostname}</span>
                     </div>
                 </div>
                 <div style="display:flex; align-items:center; gap:8px;">
-                    <button type="button" class="portal-ctrl-btn" id="portalReloadBtn" title="${reloadText}">
-                        ${reloadText}
+                    <button type="button" class="portal-ctrl-btn" id="portalReloadBtn" title="${esc(reloadText)}">
+                        ${esc(reloadText)}
                     </button>
-                    <a href="${window.escapeHtml ? window.escapeHtml(url) : url}" target="_top" class="portal-ctrl-btn" id="portalDirectBtn" title="${directText}" style="text-decoration:none;">
-                        ${directText}
+                    <a href="${esc(url)}" target="_top" rel="noopener noreferrer" class="portal-ctrl-btn" id="portalDirectBtn" title="${esc(directText)}" style="text-decoration:none;">
+                        ${esc(directText)}
                     </a>
                 </div>
             </div>
@@ -87,18 +90,18 @@
             <div class="portal-overlay-body" style="position:relative; flex:1; width:100%; height:calc(100% - 56px); background:#f8fafc;">
                 <div id="portalLoader" class="portal-overlay-loader" style="position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:#f8fafc; z-index:2; gap:12px; transition:opacity 0.3s ease;">
                     <div class="spinner" style="width:42px; height:42px; border:4px solid #cbd5e1; border-top-color:#0d5c4d; border-radius:50%; animation:spin 0.8s linear infinite;"></div>
-                    <div style="font-size:0.95rem; font-weight:700; color:#0d5c4d;">${loadingMsg}</div>
-                    <div style="font-size:0.82rem; color:#64748b;">${hostname}</div>
+                    <div style="font-size:0.95rem; font-weight:700; color:#0d5c4d;">${esc(loadingMsg)}</div>
+                    <div style="font-size:0.82rem; color:#64748b;">${safeHostname}</div>
                 </div>
 
                 <div id="portalFallbackBanner" style="display:none; position:absolute; top:0; left:0; right:0; background:#fffbeb; border-bottom:1.5px solid #fef3c7; padding:8px 16px; z-index:3; align-items:center; justify-content:space-between; font-size:0.85rem; color:#92400e; box-shadow:0 2px 6px rgba(0,0,0,0.05);">
-                    <span>⚠️ ${fallbackNotice}</span>
-                    <a href="${window.escapeHtml ? window.escapeHtml(url) : url}" target="_top" style="color:#b45309; font-weight:700; text-decoration:underline; margin-left:12px;">
-                        ${enterDirectText}
+                    <span>⚠️ ${esc(fallbackNotice)}</span>
+                    <a href="${esc(url)}" target="_top" rel="noopener noreferrer" style="color:#b45309; font-weight:700; text-decoration:underline; margin-left:12px;">
+                        ${esc(enterDirectText)}
                     </a>
                 </div>
 
-                <iframe id="portalOverlayFrame" class="portal-overlay-frame" src="${proxyUrl}" title="Official Government Portal" sandbox="allow-same-origin allow-scripts allow-forms allow-popups" style="width:100%; height:100%; border:none; background:#ffffff;"></iframe>
+                <iframe id="portalOverlayFrame" class="portal-overlay-frame" src="${esc(proxyUrl)}" title="Official Government Portal" sandbox="allow-same-origin allow-scripts allow-forms allow-popups" style="width:100%; height:100%; border:none; background:#ffffff;"></iframe>
             </div>
         `;
 

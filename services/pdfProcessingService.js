@@ -18,7 +18,7 @@ import path from 'path';
  * @param {Buffer|Uint8Array|string} input - PDF buffer or path to PDF file
  * @returns {Promise<{ text: string, charCount: number, pageCount: number, isTextExtracted: boolean, info: Object }>}
  */
-export async function extractTextFromPdf(input) {
+export async function extractTextFromPdf(input, options = {}) {
   if (!input) {
     throw new Error('PDF input (buffer or file path) is required.');
   }
@@ -75,6 +75,14 @@ export async function extractTextFromPdf(input) {
       info = result.info || {};
     }
 
+    const configuredMaxPages = Number(options.maxPages ?? process.env.MAX_PDF_PAGES);
+    if (Number.isFinite(configuredMaxPages) && configuredMaxPages > 0 && pageCount > configuredMaxPages) {
+      const limitErr = new Error(`PDF exceeds maximum allowed page limit (${configuredMaxPages} pages).`);
+      limitErr.status = 400;
+      limitErr.code = 'MAX_PDF_PAGES_EXCEEDED';
+      throw limitErr;
+    }
+
     // Strip pagination markers like "-- 1 of 2 --"
     const cleanedText = extractedText
       .replace(/--\s*\d+\s+of\s+\d+\s*--/gi, ' ')
@@ -90,6 +98,9 @@ export async function extractTextFromPdf(input) {
       info: info
     };
   } catch (err) {
+    if (err && err.code === 'MAX_PDF_PAGES_EXCEEDED') {
+      throw err;
+    }
     console.warn('[pdfProcessingService] pdf-parse extraction failed:', err.message);
     return {
       text: '',
@@ -351,10 +362,10 @@ export async function summarizeSchemeDocumentWithAI(details, aiClient = null) {
  * @returns {Promise<Object>} Fully processed document summary
  */
 export async function processSchemeDocumentPdf(pdfInput, options = {}) {
-  const { filename = '', aiClient = null } = options;
+  const { filename = '', aiClient = null, maxPages } = options;
 
   // Step 1: Extract Text & Metadata
-  const extracted = await extractTextFromPdf(pdfInput);
+  const extracted = await extractTextFromPdf(pdfInput, { maxPages });
 
   // Step 2: Extract Key Details
   const keyDetails = extractKeyDetailsForAI(extracted.text, filename);

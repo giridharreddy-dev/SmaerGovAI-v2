@@ -12,33 +12,13 @@ import * as cheerio from 'cheerio';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore, doc, setDoc } from 'firebase/firestore';
+import { isFirestoreAvailable, setDocById } from '../services/dbService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const DATA_OUTPUT_PATH = path.join(__dirname, '../data/scraped_india_gov_schemes.json');
 const MASTER_CATALOG_PATH = path.join(__dirname, '../data/national_and_ap_schemes.json');
-const CONFIG_PATH = path.join(__dirname, '../firebase-applet-config.json');
-
-// Initialize Firebase Firestore Client for DB Sync
-let db = null;
-let firestoreDbId = '(default)';
-
-try {
-  if (fs.existsSync(CONFIG_PATH)) {
-    const config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-    if (config.projectId) {
-      const app = getApps().length === 0 ? initializeApp(config) : getApp();
-      firestoreDbId = config.firestoreDatabaseId || '(default)';
-      db = getFirestore(app, firestoreDbId);
-      console.log(`🔥 Firebase Firestore connected (Database ID: ${firestoreDbId}) for Scheme Chatbot synchronization.`);
-    }
-  }
-} catch (err) {
-  console.warn('⚠️ Could not connect to Firebase Firestore:', err.message);
-}
 
 /**
  * 1. Fetch & Scrape Multi-Page Pagination from India.gov.in
@@ -207,9 +187,9 @@ Keywords: ${(sData.keywords || []).join(', ')}`;
  * 3. Push Verified Health Scheme Data to Firestore Collection (`/schemes`)
  */
 export async function pushSchemesToFirestore(schemesDict) {
-  if (!db) {
-    console.warn('⚠️ Firestore is not connected. Skipping Firestore push.');
-    return { success: false, reason: 'Firestore client not initialized' };
+  if (!isFirestoreAvailable()) {
+    console.warn('⚠️ Firestore Admin SDK is not connected. Skipping Firestore push.');
+    return { success: false, reason: 'Firestore Admin SDK not initialized' };
   }
 
   const total = Object.keys(schemesDict).length;
@@ -219,7 +199,6 @@ export async function pushSchemesToFirestore(schemesDict) {
   for (const [schemeName, data] of Object.entries(schemesDict)) {
     try {
       const schemeId = schemeName.toLowerCase().replace(/[^\w]/g, '_').slice(0, 90);
-      const schemeRef = doc(db, 'schemes', schemeId);
 
       const firestorePayload = {
         id: schemeId,
@@ -238,7 +217,7 @@ export async function pushSchemesToFirestore(schemesDict) {
         updated_at: new Date().toISOString()
       };
 
-      await setDoc(schemeRef, firestorePayload, { merge: true });
+      await setDocById('schemes', schemeId, firestorePayload, true);
       pushedCount++;
       if (pushedCount % 25 === 0 || pushedCount === total) {
         console.log(`  ✅ Upserted ${pushedCount}/${total} Firestore documents into '/schemes'`);

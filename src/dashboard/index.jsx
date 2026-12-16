@@ -661,6 +661,49 @@ export function SchemesAnalyticsDashboard({ schemes = {}, onSelectCategory, onFi
               </BarChart>
             </ResponsiveContainer>
           )}
+
+          {activeTab === 'region' && (
+            <ResponsiveContainer width="100%" height="100%" minWidth={1} minHeight={200}>
+              <BarChart
+                layout={isMobile ? 'vertical' : 'horizontal'}
+                data={regionData}
+                margin={{ top: 10, right: 15, left: 10, bottom: isMobile ? 10 : 40 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" vertical={isMobile} horizontal={!isMobile} stroke="#f1f5f9" />
+                {isMobile ? (
+                  <>
+                    <XAxis type="number" allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} />
+                    <YAxis
+                      dataKey="name"
+                      type="category"
+                      width={120}
+                      tick={{ fontSize: 10, fill: '#334155' }}
+                      tickFormatter={(val) => val.length > 18 ? val.substring(0, 16) + '…' : val}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <XAxis
+                      dataKey="name"
+                      interval={0}
+                      tick={{ fontSize: 10, fill: '#475569' }}
+                      angle={-15}
+                      textAnchor="end"
+                      height={50}
+                      tickFormatter={(val) => val.length > 18 ? val.substring(0, 16) + '…' : val}
+                    />
+                    <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} />
+                  </>
+                )}
+                <Tooltip content={<CustomChartTooltip isEn={isEn} totalCount={regionData.reduce((acc, r) => acc + r.count, 0) || 1} />} />
+                <Bar dataKey="count" radius={isMobile ? [0, 4, 4, 0] : [4, 4, 0, 0]} onClick={(entry) => onFilterDistrict && entry && onFilterDistrict(entry.key || entry.name)}>
+                  {regionData.map((_, idx) => (
+                    <Cell key={`cell-reg-${idx}`} fill={COLORS[idx % COLORS.length]} cursor="pointer" />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          )}
         </div>
       ) : (
         /* Summary Table View */
@@ -672,7 +715,7 @@ export function SchemesAnalyticsDashboard({ schemes = {}, onSelectCategory, onFi
                   {isEn ? 'Category / Segment' : 'వర్గం / విభాగం'}
                 </th>
                 <th style={{ padding: '8px 12px', fontWeight: '700', color: '#475569', textAlign: 'right' }}>
-                  {isEn ? 'Count' : 'సంఖ్య'}
+                  {activeTab === 'region' ? (isEn ? 'Beneficiaries (k)' : 'లబ్ధిదారులు (వేలలో)') : (isEn ? 'Count' : 'సంఖ్య')}
                 </th>
                 <th style={{ padding: '8px 12px', fontWeight: '700', color: '#475569', textAlign: 'right' }}>
                   {isEn ? 'Share' : 'వాటా'}
@@ -680,15 +723,20 @@ export function SchemesAnalyticsDashboard({ schemes = {}, onSelectCategory, onFi
               </tr>
             </thead>
             <tbody>
-              {(activeTab === 'category' ? categoryData : activeTab === 'benefits' ? benefitTierData : activeTab === 'age' ? ageGroupData : incomeData).map((row, idx) => (
-                <tr key={idx} style={{ borderBottom: '1px solid #f1f5f9', cursor: 'pointer', transition: 'background 0.1s' }} onClick={() => handleBarClick(row)}>
+              {(activeTab === 'category' ? categoryData : activeTab === 'benefits' ? benefitTierData : activeTab === 'age' ? ageGroupData : activeTab === 'region' ? regionData : incomeData).map((row, idx, arr) => {
+                const denom = activeTab === 'region'
+                  ? (arr.reduce((sum, item) => sum + (item.count || 0), 0) || 1)
+                  : (schemeList.length || 1);
+                return (
+                <tr key={idx} style={{ borderBottom: '1px solid #f1f5f9', cursor: 'pointer', transition: 'background 0.1s' }} onClick={() => activeTab === 'region' ? (onFilterDistrict && onFilterDistrict(row.key || row.name)) : handleBarClick(row)}>
                   <td style={{ padding: '8px 12px', fontWeight: '600', color: '#0f172a' }}>{row.name}</td>
                   <td style={{ padding: '8px 12px', textAlign: 'right', fontWeight: '800', color: '#0284c7' }}>{row.count}</td>
                   <td style={{ padding: '8px 12px', textAlign: 'right', color: '#64748b' }}>
-                    {schemeList.length > 0 ? `${Math.round((row.count / schemeList.length) * 100)}%` : '0%'}
+                    {`${Math.round((row.count / denom) * 100)}%`}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
