@@ -1,7 +1,7 @@
 # SmartGovAI Health Portal (v2 — Node.js / Express)
 
 [![Version](https://img.shields.io/badge/version-2.0.0-blue.svg)](#)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-success.svg)](#)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-success.svg)](#)
 [![React](https://img.shields.io/badge/React-19.x-61dafb.svg)](#)
 [![Gemini API](https://img.shields.io/badge/Gemini%20API-%40google%2Fgenai-8e44ad.svg)](#)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -14,7 +14,7 @@ An offline-resilient, bilingual (Telugu & English) Node.js + Express + EJS publi
 
 | Area | Stack |
 |---|---|
-| Backend | Node.js `>=18`, Express 5, `express-rate-limit`, `helmet`, CSRF & SSRF guards |
+| Backend | Node.js `>=22`, Express 5, `express-rate-limit`, `helmet`, CSRF & SSRF guards |
 | Frontend & Charts | EJS templates, Vanilla ES6 JS, Tailwind/CSS, React 19 + Recharts (`esbuild` bundle), Leaflet.js |
 | AI, Audio & Storage | `@google/genai`, Edge TTS & Web Speech API, Service Worker, Firebase Firestore / local JSON fallback |
 

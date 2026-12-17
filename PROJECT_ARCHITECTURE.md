@@ -8,7 +8,7 @@ SmartGovAI is an offline-resilient, Telugu-first public health welfare advisor d
 
 | Category | Technology / Library | Purpose & Function |
 | :--- | :--- | :--- |
-| **Backend Framework** | Node.js (v18+) & Express.js | Core Web Server, REST API routes, scheme retrieval, and Gemini AI proxy endpoints. |
+| **Backend Framework** | Node.js (v22+) & Express.js | Core Web Server, REST API routes, scheme retrieval, and Gemini AI proxy endpoints. |
 | **Templating Engine** | EJS (Embedded JavaScript) | Dynamic SSR (Server-Side Rendering) for main portal view (`views/portal.ejs`). |
 | **AI Engine** | `@google/genai` TypeScript SDK | Gemini models integration for real-time scheme simplification and multi-turn chat. |
 | **AI Models Used** | `gemini-3.5-flash`<br>`gemini-3.1-flash-lite`<br>`gemini-3.1-pro-preview` | Balanced queries (`3.5-flash`), high-speed voice responses (`3.1-flash-lite`), and complex medical eligibility queries (`3.1-pro-preview`). |
